@@ -19,6 +19,7 @@ test('MCP needs the bearer token and is not served on a kid host', async () => {
   assert.equal((await mcp({ method: 'tools/list' }, { authorization: `Bearer ${'x'.repeat(32)}` })).status, 401)
   assert.equal((await mcp({ method: 'tools/list' })).status, 200)
   assert.equal((await mcp({ method: 'tools/list' }, undefined, 'dana.example.com')).status, 404)
+  assert.equal((await mcp({ method: 'tools/list' }, undefined, 'DANA.example.com')).status, 404)
 })
 
 test('an unknown host or a built-in property name is not a kid', async () => {
@@ -39,6 +40,8 @@ test('a form posted from another host is refused', async () => {
   assert.equal((await post('https://noam.example.com')).status, 403)
   assert.equal((await post('null')).status, 403)
   assert.equal((await post('https://dana.example.com')).status, 303)
+  // 'no-referrer' makes browsers send Origin: null on the kid's own forms, which the check above refuses.
+  assert.equal((await call('/', { host: 'dana.example.com' })).headers.get('referrer-policy'), 'same-origin')
 })
 
 test('child-written text comes back labelled, and unknown kids are refused', async () => {

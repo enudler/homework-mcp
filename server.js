@@ -19,6 +19,8 @@ const DB_PATH = env.DB_PATH ?? 'data/homework.db'
 
 mkdirSync(dirname(DB_PATH), { recursive: true })
 const db = new DatabaseSync(DB_PATH)
+// Deleted photos and answers are overwritten, not just unlinked.
+db.exec('PRAGMA secure_delete = ON')
 db.exec(`
 CREATE TABLE IF NOT EXISTS codes (kid TEXT PRIMARY KEY, hash TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS assignments (
@@ -346,7 +348,7 @@ const json = (res, status, body) => send(res, status, JSON.stringify(body), { 'C
 const CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 const html = (res, body, status = 200) => send(res, status, body, {
   'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
-  'Content-Security-Policy': CSP, 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy': CSP, 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'same-origin',
 })
 const redirect = (res, to, headers = {}) => send(res, 303, '', { Location: to, ...headers })
 
@@ -379,7 +381,7 @@ async function route(req, res) {
   const path = new URL(req.url, 'http://x').pathname
   if (path === '/health') return send(res, 200, 'ok')
 
-  const slug = host => (host ?? '').split(/[.:]/)[0]
+  const slug = host => (host ?? '').toLowerCase().split(/[.:]/)[0]
   const host = req.headers['x-forwarded-host'] ?? req.headers.host
   const kid = slug(host)
   // MCP is for the gateway on the private network; the kids' public host names never serve it.
@@ -441,7 +443,7 @@ async function route(req, res) {
   }
   if (!a.submitted_at) return html(res, view.assignment(a))
   const waiting = a.results?.some(r => r.score === null)
-  if (!a.results || (waiting && Date.now() - (lastTry.get(a.id) ?? 0) > RETRY_GAP_MS)) a = await grade(a)
+  if ((!a.results || waiting) && Date.now() - (lastTry.get(a.id) ?? 0) > RETRY_GAP_MS) a = await grade(a)
   return html(res, view.result(a))
 }
 
