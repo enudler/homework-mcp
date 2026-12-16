@@ -7,8 +7,15 @@ const { handler } = await import('./server.js')
 
 const server = http.createServer(handler).listen(0)
 test.after(() => server.close())
-const call = (path, { host = 'homework:3000', ...init } = {}) =>
-  fetch(`http://127.0.0.1:${server.address().port}${path}`, { redirect: 'manual', ...init, headers: { 'x-forwarded-host': host, ...init.headers } })
+// fetch cannot set Host, and the app reads the kid from it.
+const call = (path, { host = 'homework:3000', method = 'GET', headers = {}, body } = {}) => new Promise((resolve, reject) => {
+  const type = body instanceof URLSearchParams ? { 'content-type': 'application/x-www-form-urlencoded' } : {}
+  const req = http.request({ port: server.address().port, path, method, headers: { ...type, ...headers, host } }, async res => {
+    const text = Buffer.concat(await res.toArray()).toString()
+    resolve({ status: res.statusCode, headers: { get: k => [res.headers[k]].flat().join(', ') }, text: async () => text, json: async () => JSON.parse(text) })
+  })
+  req.on('error', reject).end(body ? String(body) : undefined)
+})
 const mcp = (body, headers = { authorization: `Bearer ${'t'.repeat(32)}` }, host) =>
   call('/mcp', { method: 'POST', host, headers, body: JSON.stringify({ jsonrpc: '2.0', id: 1, ...body }) })
 const tool = async (name, args) => JSON.parse((await (await mcp({ method: 'tools/call', params: { name, arguments: args } })).json()).result.content[0].text)
@@ -25,6 +32,7 @@ test('MCP needs the bearer token and is not served on a kid host', async () => {
 test('an unknown host or a built-in property name is not a kid', async () => {
   assert.equal((await call('/', { host: 'constructor.example.com' })).status, 404)
   assert.equal((await call('/', { host: 'other.example.com' })).status, 404)
+  assert.equal((await call('/', { host: 'other.example.com', headers: { 'x-forwarded-host': 'dana.example.com' } })).status, 404)
 })
 
 test("a kid cannot open another kid's assignment", async () => {

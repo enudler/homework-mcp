@@ -9,6 +9,7 @@ import * as view from './views.js'
 
 const env = process.env
 for (const k of ['SECRET', 'MCP_TOKEN', 'KIDS', 'BASE_DOMAIN']) if (!env[k]) throw new Error(`${k} is required`)
+for (const k of ['SECRET', 'MCP_TOKEN']) if (env[k].length < 32) throw new Error(`${k} must be at least 32 characters`)
 
 // No prototype: the slug comes from the Host header, and "constructor" must not be a kid.
 const KIDS = Object.assign(Object.create(null), Object.fromEntries(env.KIDS.split(',').map(s => s.trim().split(':'))))
@@ -397,10 +398,10 @@ async function route(req, res) {
   if (path === '/health') return send(res, 200, 'ok')
 
   const slug = host => (host ?? '').toLowerCase().split(/[.:]/)[0]
-  const host = req.headers['x-forwarded-host'] ?? req.headers.host
+  const host = req.headers.host
   const kid = slug(host)
   // MCP is for the gateway on the private network; the kids' public host names never serve it.
-  if (path === '/mcp') return KIDS[kid] || KIDS[slug(req.headers.host)] ? send(res, 404, 'not found') : mcp(req, res)
+  if (path === '/mcp') return KIDS[kid] ? send(res, 404, 'not found') : mcp(req, res)
   const name = KIDS[kid]
   if (!name) return send(res, 404, 'not found')
   const post = req.method === 'POST'

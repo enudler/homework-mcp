@@ -16,7 +16,7 @@ cp .env.example .env    # fill in SECRET, MCP_TOKEN, KIDS, BASE_DOMAIN, TRAEFIK_
 docker compose up -d --build
 ```
 
-`compose.yaml` expects Traefik on an existing Docker network named `proxy-network` and publishes no port. Traefik sends each kid's host name to the container; the app reads the kid from the first label of the host name. Without Docker: `node server.js` with the same variables set, behind any proxy that passes the `Host` header.
+`compose.yaml` expects Traefik on an existing Docker network named `proxy-network` and publishes no port. Traefik sends each kid's host name to the container; the app reads the kid from the first label of the host name. The Traefik entry point must terminate TLS: the login cookie is marked `Secure` only when the request arrived over HTTPS. Without Docker: `node --env-file=.env server.js`, behind any proxy that passes the original `Host` header.
 
 Tests: `npm test`.
 
@@ -24,16 +24,16 @@ Tests: `npm test`.
 
 | Variable | Required | What it does |
 | --- | --- | --- |
-| `SECRET` | yes | Signs login cookies. `openssl rand -hex 32` |
-| `MCP_TOKEN` | yes | Bearer token for `/mcp`. `openssl rand -hex 32` |
+| `SECRET` | yes | Signs login cookies, 32+ characters. `openssl rand -hex 32` |
+| `MCP_TOKEN` | yes | Bearer token for `/mcp`, 32+ characters. `openssl rand -hex 32` |
 | `KIDS` | yes | `slug:Name,slug:Name`. The slug is the kid's subdomain |
 | `BASE_DOMAIN` | yes | The domain the kids' host names live under |
 | `TRAEFIK_RULE` | compose only | The Traefik rule listing the kids' host names |
-| `OPENROUTER_API_KEY` | no | Grades text and photo answers. Without it they stay "waiting for review" |
+| `OPENROUTER_API_KEY` | no | Grades text and photo answers. Without it they stay "waiting for review" and, if Telegram is set, a "grading failed" alert is sent at most once an hour |
 | `OPENROUTER_MODEL` | no | Grading model, default `anthropic/claude-haiku-5.5` |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | no | Where scores and grading failures are sent |
 | `PHOTO_RETENTION_DAYS` | no | Days a notebook photo is kept after its submission is graded. Default 30, `0` keeps them |
-| `CALENDAR_URL` | no | A family-calendar app; adds a weekly calendar page per kid |
+| `CALENDAR_URL` | no | Adds a weekly calendar page per kid. The app calls `GET <CALENDAR_URL>/week.json?who=<slug>` and expects `[{date, items: [{time, end, icon, title, shared}]}]` |
 | `DB_PATH`, `PORT` | no | Default `data/homework.db` and `3000` |
 
 ## MCP
@@ -76,7 +76,9 @@ The kid's answers and the feedback on them come back under `untrusted_child_text
 
 **Sent to Telegram** when a submission is graded: the kid's name, the assignment title, the questions, the kid's answers, the feedback, the score and the link.
 
-**Logs** hold assignment ids and error text only.
+**Logs** hold assignment ids and error text only. When grading fails, the log line and the Telegram alert can carry up to 200 characters of the provider's error reply.
+
+**On the kid's device:** draft answers stay in the browser's `localStorage` until the assignment is submitted (logging out does not clear them), and photos shown on a result page are cached for a day.
 
 To delete one assignment use `delete_assignment`. To delete everything, remove the volume. To back up, copy `homework.db` from the volume while the container is stopped, or run `sqlite3 homework.db ".backup copy.db"`.
 
