@@ -52,3 +52,17 @@ test('child-written text comes back labelled, and unknown kids are refused', asy
   const res = await (await mcp({ method: 'tools/call', params: { name: 'reset_code', arguments: { kid: 'nobody' } } })).json()
   assert.equal(res.result.isError, true)
 })
+
+test("a school password shows only on that kid's own page, and no tool reads it back", async () => {
+  const home = async host => (await call('/', { host, headers: { cookie: await login(host) } })).text()
+  await tool('reset_code', { kid: 'dana' })
+  const early = await (await mcp({ method: 'tools/call', params: { name: 'set_school_login', arguments: { kid: 'dana', username: '1234567', password: 'pw<&>secret' } } })).json()
+  assert.equal(early.result.isError, true)
+  await home('dana.example.com')
+  await tool('set_school_login', { kid: 'dana', username: '1234567', password: 'pw<&>secret' })
+  assert.ok((await home('dana.example.com')).includes('pw&lt;&amp;&gt;secret'))
+  assert.ok(!(await home('noam.example.com')).includes('secret'))
+  assert.ok(!JSON.stringify([await tool('list_kids', {}), await tool('get_stats', {})]).includes('secret'))
+  await tool('reset_code', { kid: 'dana' })
+  assert.ok(!(await home('dana.example.com')).includes('secret'))
+})

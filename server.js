@@ -23,6 +23,7 @@ const db = new DatabaseSync(DB_PATH)
 db.exec('PRAGMA secure_delete = ON')
 db.exec(`
 CREATE TABLE IF NOT EXISTS codes (kid TEXT PRIMARY KEY, hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS school_logins (kid TEXT PRIMARY KEY, username TEXT NOT NULL, password TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS assignments (
   id TEXT PRIMARY KEY, kid TEXT NOT NULL, title TEXT NOT NULL, subject TEXT NOT NULL,
   intro TEXT, passage TEXT, source_url TEXT, questions TEXT NOT NULL, created_at INTEGER NOT NULL,
@@ -42,6 +43,7 @@ const parse = row => row && {
 const getAssignment = (id, kid) => parse(db.prepare('SELECT * FROM assignments WHERE id = ? AND kid = ?').get(id, kid))
 const listAssignments = kid => db.prepare('SELECT * FROM assignments WHERE kid = ? ORDER BY created_at DESC').all(kid).map(parse)
 const photo = (id, i) => db.prepare('SELECT data FROM photos WHERE id = ? AND i = ?').get(id, i)?.data
+const schoolLogin = kid => db.prepare('SELECT username, password FROM school_logins WHERE kid = ?').get(kid)
 const urlFor = a => `https://${a.kid}.${BASE_DOMAIN}/a/${a.id}`
 const iso = at => at && new Date(at).toISOString()
 
@@ -174,7 +176,7 @@ const TOOLS = {
     inputSchema: { type: 'object', properties: {} },
     run: () => Object.entries(KIDS).map(([kid, name]) => {
       const all = listAssignments(kid)
-      return { kid, name, url: `https://${kid}.${BASE_DOMAIN}`, has_code: !!codeHash(kid), open: all.filter(a => !a.submitted_at).length, submitted: all.filter(a => a.submitted_at).length }
+      return { kid, name, url: `https://${kid}.${BASE_DOMAIN}`, has_code: !!codeHash(kid), has_school_login: !!schoolLogin(kid), open: all.filter(a => !a.submitted_at).length, submitted: all.filter(a => a.submitted_at).length }
     }),
   },
   create_assignment: {
@@ -275,12 +277,25 @@ const TOOLS = {
       }
     },
   },
+  set_school_login: {
+    description: "Save a kid's Ministry of Education user code and password. They are shown only on that kid's own page, behind a reveal, next to the links to the school sites. No tool reads them back. The kid must have a login code first, and reset_code forgets the school login too.",
+    inputSchema: { type: 'object', required: ['kid', 'username', 'password'], properties: { kid: kidProp, username: { type: 'string' }, password: { type: 'string' } } },
+    run({ kid, username, password }) {
+      knownKid(kid)
+      // Without a code the next visitor chooses one and would see the password.
+      if (!codeHash(kid)) throw new Error('this kid has no login code yet; let them choose one first')
+      for (const [k, v] of Object.entries({ username, password })) if (typeof v !== 'string' || !v.trim() || v.length > 100) throw new Error(`${k} is required`)
+      db.prepare('INSERT OR REPLACE INTO school_logins (kid, username, password) VALUES (?, ?, ?)').run(kid, username.trim(), password)
+      return { kid, saved: true }
+    },
+  },
   reset_code: {
-    description: "Forget a kid's login code. Their devices are logged out and the next visit asks them to choose a new code.",
+    description: "Forget a kid's login code and their school login. Their devices are logged out and the next visit asks them to choose a new code; save the school login again after that.",
     inputSchema: { type: 'object', required: ['kid'], properties: { kid: kidProp } },
     run({ kid }) {
       knownKid(kid)
       db.prepare('DELETE FROM codes WHERE kid = ?').run(kid)
+      db.prepare('DELETE FROM school_logins WHERE kid = ?').run(kid)
       return { reset: kid }
     },
   },
@@ -414,7 +429,7 @@ async function route(req, res) {
   }
 
   if (path === '/logout' && post) return redirect(res, '/', cookie(req, '', 0))
-  if (path === '/') return html(res, view.home(name, listAssignments(kid), !!env.CALENDAR_URL))
+  if (path === '/') return html(res, view.home(name, listAssignments(kid), !!env.CALENDAR_URL, schoolLogin(kid)))
   if (path === '/week' && env.CALENDAR_URL) {
     const r = await fetch(`${env.CALENDAR_URL}/week.json?who=${kid}`, { signal: AbortSignal.timeout(20_000) })
     if (!r.ok) throw new Error(`calendar ${r.status}`)

@@ -67,6 +67,8 @@ fieldset{border:0;margin:0;padding:0;min-width:0}
   textarea{border:1px solid #999;min-height:9rem}
   .name-line{display:block!important}
 }
+.school summary{cursor:pointer;font-weight:650;min-height:44px;display:flex;align-items:center}
+.school code{font:inherit;font-weight:700;font-size:1.15rem;user-select:all;-webkit-user-select:all}
 .name-line{display:none;margin:.6rem 0 1rem}
 `
 
@@ -91,7 +93,18 @@ export const login = (name, isNew, error) => page(`העבודות של ${name}`,
   </form>
 </div>`)
 
-export function home(name, rows, hasCalendar) {
+const SCHOOL_SITES = [['גלים', 'https://pro.galim.org.il/?lang=he'], ['אופק', 'https://myofek.cet.ac.il/he']]
+
+const school = login => `
+<h2>אתרי הלימוד</h2>
+<div class="card school">
+  <div class="actions" style="margin-top:0">${SCHOOL_SITES.map(([label, url]) => `<a class="btn" href="${url}" target="_blank" rel="noopener">${label} ←</a>`).join('')}</div>
+  ${login ? `<details><summary>🔑 להציג את קוד המשתמש והסיסמה של משרד החינוך</summary>
+  <p>קוד משתמש: <code dir="ltr">${esc(login.username)}</code></p>
+  <p>סיסמה: <code dir="ltr">${esc(login.password)}</code></p></details>` : ''}
+</div>`
+
+export function home(name, rows, hasCalendar, login) {
   const todo = rows.filter(a => !a.submitted_at)
   const done = rows.filter(a => a.submitted_at)
   const row = a => `
@@ -113,6 +126,7 @@ export function home(name, rows, hasCalendar) {
 ${hasCalendar ? '<p><a class="btn read" href="/week">📅 המערכת השבועית שלי</a></p>' : ''}
 <h2>משימות חדשות</h2>
 ${todo.length ? todo.map(row).join('') : '<div class="card meta">אין משימות חדשות כרגע 🎉</div>'}
+${school(login)}
 ${done.length ? `<h2>מה שכבר הוגש</h2>${done.map(row).join('')}` : ''}`)
 }
 
