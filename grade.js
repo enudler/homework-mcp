@@ -1,0 +1,59 @@
+const TYPES = ['single', 'multi', 'text', 'photo']
+export const written = q => q.type === 'text' || q.type === 'photo'
+
+export function validateQuestions(questions) {
+  if (!Array.isArray(questions) || !questions.length) throw new Error('questions must be a non-empty array')
+  return questions.map((q, n) => {
+    const fail = msg => { throw new Error(`question ${n + 1}: ${msg}`) }
+    if (!TYPES.includes(q?.type)) fail(`type must be one of ${TYPES.join(', ')}`)
+    if (typeof q.q !== 'string' || !q.q.trim()) fail('q (the question text) is required')
+    const points = q.points ?? 1
+    if (typeof points !== 'number' || !Number.isFinite(points) || points <= 0) fail('points must be a positive number')
+    if (written(q)) {
+      if (typeof q.answer !== 'string' || !q.answer.trim()) fail('answer (model answer) is required for text and photo questions')
+      return { type: q.type, q: q.q, answer: q.answer, points }
+    }
+    if (!Array.isArray(q.options) || q.options.length < 2 || q.options.some(o => typeof o !== 'string' || !o.trim())) {
+      fail('options must be at least 2 non-empty strings')
+    }
+    const inRange = i => Number.isInteger(i) && i >= 0 && i < q.options.length
+    if (q.type === 'single') {
+      if (!inRange(q.correct)) fail('correct must be the 0-based index of the right option')
+      return { type: 'single', q: q.q, options: q.options, correct: q.correct, points }
+    }
+    if (!Array.isArray(q.correct) || !q.correct.length || !q.correct.every(inRange) || new Set(q.correct).size !== q.correct.length) {
+      fail('correct must be a non-empty array of distinct 0-based option indexes')
+    }
+    return { type: 'multi', q: q.q, options: q.options, correct: q.correct, points }
+  })
+}
+
+export function gradeChoice(q, answer) {
+  if (q.type === 'single') return answer === q.correct ? 1 : 0
+  const picked = new Set(answer ?? [])
+  const hits = q.correct.filter(i => picked.has(i)).length
+  const wrong = picked.size - hits
+  return Math.max(0, (hits - wrong) / q.correct.length)
+}
+
+// Score is 0-100 over the questions graded so far; pending counts text answers still waiting for the grader.
+export function summarize(questions, results) {
+  let earned = 0, total = 0, pending = 0
+  questions.forEach((q, i) => {
+    const s = results[i].score
+    if (s === null) return pending++
+    earned += s * q.points
+    total += q.points
+  })
+  return { score: total ? Math.round((earned / total) * 100) : null, pending }
+}
+
+export function parseGrades(text, idxs) {
+  const arr = JSON.parse(text.slice(text.indexOf('['), text.lastIndexOf(']') + 1))
+  const out = new Map()
+  for (const g of arr) {
+    if (!idxs.includes(g?.i) || typeof g.score !== 'number' || Number.isNaN(g.score)) continue
+    out.set(g.i, { score: Math.min(1, Math.max(0, g.score)), feedback: String(g.feedback ?? '').slice(0, 600) })
+  }
+  return out
+}
