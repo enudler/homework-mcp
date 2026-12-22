@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 
-Object.assign(process.env, { SECRET: 's'.repeat(32), MCP_TOKEN: 't'.repeat(32), KIDS: 'dana:Dana,noam:Noam', BASE_DOMAIN: 'example.com', DB_PATH: ':memory:' })
+Object.assign(process.env, { SECRET: 's'.repeat(32), MCP_TOKEN: 't'.repeat(32), KIDS: 'dana:Dana,noam:Noam,kim:Kim', BASE_DOMAIN: 'example.com', DB_PATH: ':memory:' })
 const { handler } = await import('./server.js')
 
 const server = http.createServer(handler).listen(0)
@@ -73,4 +73,38 @@ test("a school password shows only on that kid's own page, and no tool reads it 
   assert.ok(!JSON.stringify([await tool('list_kids', {}), await tool('get_stats', {})]).includes('secret'))
   await tool('reset_code', { kid: 'dana' })
   assert.ok(!(await home('dana.example.com')).includes('secret'))
+})
+
+test('a burst of wrong codes still locks the login after five', async () => {
+  await login('kim.example.com')
+  // Headers now, body later: every guess is in flight before the first one fails.
+  const guess = code => new Promise((resolve, reject) => {
+    const body = `code=${code}`
+    const req = http.request({ port: server.address().port, path: '/login', method: 'POST', headers: { host: 'kim.example.com', 'content-type': 'application/x-www-form-urlencoded', 'content-length': body.length } }, res => resolve(res.resume().statusCode))
+    req.on('error', reject).flushHeaders()
+    setTimeout(() => req.end(body), 100)
+  })
+  const statuses = await Promise.all(Array.from({ length: 8 }, (_, i) => guess(`wrong-${i}`)))
+  assert.deepEqual(statuses.sort(), [401, 401, 401, 401, 401, 429, 429, 429])
+})
+
+test('a result page opened while the grader is still answering shows the wait, not an error', async () => {
+  const { id } = await tool('create_assignment', { kid: 'noam', title: 't', subject: 's', questions: [{ type: 'text', q: 'q', answer: 'a' }] })
+  const cookie = await login('noam.example.com')
+  const realFetch = globalThis.fetch
+  let answer
+  globalThis.fetch = () => new Promise(resolve => { answer = resolve })
+  process.env.OPENROUTER_API_KEY = 'test'
+  try {
+    const submit = call(`/a/${id}`, { method: 'POST', host: 'noam.example.com', headers: { cookie }, body: new URLSearchParams({ q0: 'hello' }) })
+    while (!answer) await new Promise(r => setTimeout(r, 10))
+    assert.equal((await call(`/a/${id}`, { host: 'noam.example.com', headers: { cookie } })).status, 200)
+    answer({ ok: true, json: async () => ({ choices: [{ message: { content: '[{"i":0,"score":1,"feedback":"ok"}]' } }] }) })
+    assert.equal((await submit).status, 303)
+    assert.deepEqual((await tool('get_assignment', { id })).scores, [1])
+  } finally {
+    answer?.({ ok: false, status: 500, text: async () => '' })
+    globalThis.fetch = realFetch
+    delete process.env.OPENROUTER_API_KEY
+  }
 })
