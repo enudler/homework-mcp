@@ -174,3 +174,9 @@ test('the tool descriptions explain waiting', async () => {
     assert.match(result.tools.find(t => t.name === name).description, /waiting is the number of answers/)
   }
 })
+
+test('initialize answers only with a protocol version the server supports', async () => {
+  const answered = async protocolVersion => (await (await mcp({ method: 'initialize', params: { protocolVersion } })).json()).result.protocolVersion
+  for (const v of ['2025-06-18', '2025-03-26', '2024-11-05']) assert.equal(await answered(v), v)
+  for (const v of ['1999-01-01', '2099-01-01', 5, undefined]) assert.equal(await answered(v), '2025-06-18')
+})

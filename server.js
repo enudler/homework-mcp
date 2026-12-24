@@ -171,6 +171,8 @@ function alertParent(text) {
 
 // ---- MCP (stateless Streamable HTTP, JSON responses only)
 
+const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'] // newest first
+
 const kidProp = { type: 'string', enum: Object.keys(KIDS) }
 function knownKid(kid) {
   if (!KIDS[kid]) throw new Error(`unknown kid, use one of: ${Object.keys(KIDS).join(', ')}`)
@@ -319,8 +321,9 @@ const TOOLS = {
 function rpc(msg) {
   const reply = result => ({ jsonrpc: '2.0', id: msg.id, result })
   if (msg.method === 'initialize') {
+    const asked = msg.params?.protocolVersion
     return reply({
-      protocolVersion: msg.params?.protocolVersion ?? '2025-06-18',
+      protocolVersion: PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0],
       capabilities: { tools: {} },
       serverInfo: { name: 'homework', version: '1.0.0' },
       instructions: 'Homework for the kids. Write the questions yourself in the language of the subject, fitted to the kid and the material the parent gives you; check list_assignments/get_assignment first to build on past mistakes.',
