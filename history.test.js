@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 const dir = mkdtempSync(join(tmpdir(), 'homework-history-'))
 const DB_PATH = join(dir, 'test.db')
-const KIDS = ['dana', 'noam', 'kim', 'lior', 'omer', 'tal', 'gal']
+const KIDS = ['dana', 'noam', 'kim', 'lior', 'omer', 'tal', 'gal', 'roni']
 Object.assign(process.env, { SECRET: 's'.repeat(32), MCP_TOKEN: 't'.repeat(32), KIDS: KIDS.map(k => `${k}:${k}`).join(','), BASE_DOMAIN: 'example.com', DB_PATH })
 for (const k of ['OPENROUTER_API_KEY', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID', 'CALENDAR_URL']) delete process.env[k]
 const { handler } = await import('./server.js')
@@ -51,7 +51,10 @@ const create = async (kid, n) => {
   }
   return ids
 }
-const submit = (id, at, score) => db.prepare('UPDATE assignments SET submitted_at = ?, score = ? WHERE id = ?').run(at, score, id)
+// A null score leaves the one answer waiting for a grade.
+const submit = (id, at, score) => db.prepare('UPDATE assignments SET submitted_at = ?, score = ?, results = ? WHERE id = ?')
+  .run(at, score, JSON.stringify([{ score: score === null ? null : score / 100 }]), id)
+const kidStats = async kid => JSON.parse((await call('get_stats', {})).content[0].text).kids.find(k => k.kid === kid)
 const walk = async (kid, limit) => {
   const pages = []
   let before
@@ -68,7 +71,7 @@ test('the history is the 20 newest and the total', async () => {
   const { list, ids, total } = await history({ kid: 'dana' })
   assert.deepEqual(ids, all.slice(0, 20))
   assert.equal(total, 25)
-  assert.deepEqual(Object.keys(list[0]), ['id', 'title', 'subject', 'questions', 'url', 'created', 'submitted', 'score'])
+  assert.deepEqual(Object.keys(list[0]), ['id', 'title', 'subject', 'questions', 'url', 'created', 'submitted', 'score', 'waiting'])
   assert.deepEqual(await history({ kid: 'noam' }), { list: [], ids: [], total: 0 })
 })
 
@@ -108,7 +111,7 @@ test('a wrong limit or before says what is allowed', async () => {
 })
 
 test('stats list the 20 last submitted and count all of them', async () => {
-  const stats = async () => JSON.parse((await call('get_stats', {})).content[0].text).kids.find(k => k.kid === 'gal')
+  const stats = () => kidStats('gal')
   const newestFirst = await create('gal', 26)
   const ids = newestFirst.toReversed().slice(1) // oldest first; the oldest stays open
   ids.slice(0, 3).forEach((id, i) => submit(id, 1000 + i, 90))
@@ -123,7 +126,29 @@ test('stats list the 20 last submitted and count all of them', async () => {
   assert.equal(got.submitted, 25)
   assert.equal(got.average_score, Math.round((19 * 100 + 50) / 24))
   assert.equal(got.scores.length, 20)
-  assert.deepEqual(got.scores[0], { title: 'made-up 1', subject: 's', score: 50, submitted: new Date(9000).toISOString() })
+  assert.deepEqual(got.scores[0], { title: 'made-up 1', subject: 's', score: 50, waiting: 0, submitted: new Date(9000).toISOString() })
   assert.equal(got.scores[1].score, null)
   assert.deepEqual(got.scores.map(s => s.submitted), got.scores.map(s => s.submitted).toSorted().toReversed())
+})
+
+test('an old assignment with waiting answers is counted, outside the average and the 20 scores', async () => {
+  const [old, ...newer] = (await create('roni', 22)).toReversed()
+  newer.forEach((id, i) => submit(id, 2000 + i, 80))
+  // A partial score that would lower the average if it counted.
+  submit(old, 1000, 0)
+  db.prepare('UPDATE assignments SET results = ? WHERE id = ?').run(JSON.stringify([{ score: null }]), old)
+
+  const first = await history({ kid: 'roni' })
+  const rest = await history({ kid: 'roni', before: first.ids.at(-1) })
+  assert.equal(first.total, 22)
+  assert.ok(first.list.every(a => a.waiting === 0))
+  assert.deepEqual(rest.list.map(a => [a.id === old, a.waiting]), [[false, 0], [true, 1]])
+
+  const got = await kidStats('roni')
+  assert.equal(got.submitted, 22)
+  assert.equal(got.open, 0)
+  assert.equal(got.waiting, 1)
+  assert.equal(got.average_score, 80)
+  assert.equal(got.scores.length, 20)
+  assert.ok(got.scores.every(s => s.waiting === 0 && s.score === 80))
 })

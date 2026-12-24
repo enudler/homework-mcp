@@ -137,7 +137,7 @@ To report a security issue, open a private security advisory on this repository.
 npm test
 ```
 
-There are no dependencies, so there is nothing to install. The tests use Node's test runner and an in-memory database, and make no network calls.
+There are no dependencies, so there is nothing to install. The tests use Node's test runner and a throwaway database, and make no network calls.
 
 ## License
 
