@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 
-Object.assign(process.env, { SECRET: 's'.repeat(32), MCP_TOKEN: 't'.repeat(32), KIDS: 'dana:Dana,noam:Noam,kim:Kim', BASE_DOMAIN: 'example.com', DB_PATH: ':memory:' })
+Object.assign(process.env, { SECRET: 's'.repeat(32), MCP_TOKEN: 't'.repeat(32), KIDS: 'dana:Dana,noam:Noam,kim:Kim,lee:Lee', BASE_DOMAIN: 'example.com', DB_PATH: ':memory:' })
 const { handler } = await import('./server.js')
 
 const server = http.createServer(handler).listen(0)
@@ -107,4 +107,76 @@ test('a result page opened while the grader is still answering shows the wait, n
     globalThis.fetch = realFetch
     delete process.env.OPENROUTER_API_KEY
   }
+})
+
+test('an assignment with answers waiting for a grade says so and stays out of the average', async t => {
+  const single = { type: 'single', q: 'q', options: ['a', 'b'], correct: 0 }
+  const create = async (title, questions) => (await tool('create_assignment', { kid: 'lee', title, subject: 's', questions })).id
+  const host = 'lee.example.com'
+  const cookie = await login(host)
+  const page = async path => (await call(path, { host, headers: { cookie } })).text()
+  const submit = (id, answers) => call(`/a/${id}`, { method: 'POST', host, headers: { cookie }, body: new URLSearchParams(answers) })
+  const stats = async () => (await tool('get_stats', {})).kids.find(k => k.kid === 'lee')
+  const check = async (id, score, waiting, average) => {
+    const listed = (await tool('list_assignments', { kid: 'lee' })).find(a => a.id === id)
+    const got = await tool('get_assignment', { id })
+    for (const a of [listed, got]) assert.deepEqual([a.score, a.waiting], [score, waiting])
+    const s = await stats()
+    assert.deepEqual([s.waiting, s.average_score, s.scores.find(a => a.title === 'mixed').waiting], [waiting, average, waiting])
+  }
+
+  const realFetch = globalThis.fetch
+  const sent = []
+  let grades = []
+  globalThis.fetch = async (url, { body }) => {
+    if (url.startsWith('https://openrouter.ai/')) return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify(grades) } }] }) }
+    sent.push(JSON.parse(body).text)
+    return { ok: true }
+  }
+  delete process.env.OPENROUTER_API_KEY
+  Object.assign(process.env, { TELEGRAM_BOT_TOKEN: 'fake-token', TELEGRAM_CHAT_ID: '1' })
+  try {
+    const id = await create('mixed', [single, ...Array.from({ length: 9 }, () => ({ type: 'text', q: 'q', answer: 'a' }))])
+    await submit(id, Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`q${i}`, i ? 'x' : '0'])))
+    await check(id, 100, 9, null)
+    assert.ok((await page(`/a/${id}`)).includes('9 שאלות עוד בבדיקה'))
+    assert.ok((await page('/')).includes('>100<'))
+    const message = sent.find(m => m.includes('ציון: 100'))
+    assert.ok(message.includes('זמני, 9 שאלות עוד לא נבדקו'))
+
+    await submit(await create('wrong', [single]), { q0: '1' })
+    await check(id, 100, 9, 0)
+    await create('open', [single])
+    assert.equal((await tool('list_assignments', { kid: 'lee' })).find(a => a.title === 'open').waiting, 0)
+    await check(id, 100, 9, 0)
+
+    process.env.OPENROUTER_API_KEY = 'test'
+    let now = Date.now()
+    t.mock.method(Date, 'now', () => now)
+    const retry = async (from, to) => {
+      grades = Array.from({ length: to - from + 1 }, (_, i) => ({ i: from + i, score: 0, feedback: 'ok' }))
+      now += 3 * 60_000
+      await page(`/a/${id}`)
+    }
+    await retry(1, 4)
+    await check(id, 20, 5, 0)
+    await retry(5, 9)
+    await check(id, 10, 0, 5)
+  } finally {
+    globalThis.fetch = realFetch
+    for (const k of ['OPENROUTER_API_KEY', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID']) delete process.env[k]
+  }
+})
+
+test('the tool descriptions explain waiting', async () => {
+  const { result } = await (await mcp({ method: 'tools/list' })).json()
+  for (const name of ['list_assignments', 'get_assignment', 'get_stats']) {
+    assert.match(result.tools.find(t => t.name === name).description, /waiting is the number of answers/)
+  }
+})
+
+test('initialize answers only with a protocol version the server supports', async () => {
+  const answered = async protocolVersion => (await (await mcp({ method: 'initialize', params: { protocolVersion } })).json()).result.protocolVersion
+  for (const v of ['2025-06-18', '2025-03-26', '2024-11-05']) assert.equal(await answered(v), v)
+  for (const v of ['1999-01-01', '2099-01-01', 5, undefined]) assert.equal(await answered(v), '2025-06-18')
 })
