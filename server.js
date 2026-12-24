@@ -114,10 +114,14 @@ async function gradeText(a, idxs) {
   const data = await res.json()
   db.prepare('INSERT INTO usage (at, kid, model, prompt_tokens, completion_tokens, cost) VALUES (?, ?, ?, ?, ?, ?)')
     .run(Date.now(), a.kid, data.model ?? null, data.usage?.prompt_tokens ?? 0, data.usage?.completion_tokens ?? 0, data.usage?.cost ?? null)
+  if (data.choices[0].finish_reason === 'length') throw new Error('grader reply cut off (finish_reason "length")')
   return parseGrades(data.choices[0].message.content, idxs)
 }
 
 const RETRY_GAP_MS = 2 * 60_000
+// Long homework is graded in groups, so that each reply fits in max_tokens. Why 4: about 235 tokens
+// per answer were measured, so a full group stays near half the limit.
+const GROUP_SIZE = 4
 const lastTry = new Map()
 
 // Also called when a result page is opened with text answers still ungraded, so a grader outage heals itself.
@@ -126,19 +130,31 @@ async function grade(a) {
   const results = a.results ?? a.questions.map((q, i) =>
     !written(q) ? { score: gradeChoice(q, a.answers[i]) } : a.answers[i] ? { score: null } : { score: 0 })
   const open = results.flatMap((r, i) => (r.score === null ? [i] : []))
-  if (open.length) {
-    // The result page needs results while the grader is still answering.
-    if (!a.results) db.prepare('UPDATE assignments SET results = ? WHERE id = ?').run(JSON.stringify(results), a.id)
-    try {
-      for (const [i, g] of await gradeText(a, open)) results[i] = g
-    } catch (e) {
-      console.error(`grading ${a.id} failed:`, e.message)
-      alertParent(`⚠️ בדיקת התשובות של ${KIDS[a.kid]} נכשלה${e.message.includes(' 402') ? ': נגמר הקרדיט ב-OpenRouter' : ''}.\nהתשובות נשמרו וייבדקו כשהדף ייפתח שוב.\n${e.message.slice(0, 150)}`)
-    }
+  const save = () => {
+    const summary = summarize(a.questions, results)
+    db.prepare('UPDATE assignments SET results = ?, score = ? WHERE id = ?').run(JSON.stringify(results), summary.score, a.id)
+    return summary
   }
-  const { score, pending } = summarize(a.questions, results)
+  // The result page needs results while the grader is still answering.
+  if (open.length && !a.results) db.prepare('UPDATE assignments SET results = ? WHERE id = ?').run(JSON.stringify(results), a.id)
+  const groups = Array.from({ length: Math.ceil(open.length / GROUP_SIZE) }, (_, n) => open.slice(n * GROUP_SIZE, (n + 1) * GROUP_SIZE))
+  const errors = []
+  // In parallel: the whole round takes no longer than one request and ends before the next retry may start.
+  await Promise.all(groups.map(async idxs => {
+    try {
+      for (const [i, g] of await gradeText(a, idxs)) results[i] = g
+      save()
+    } catch (e) {
+      console.error(`grading ${a.id} failed (${idxs.length} answers from question ${idxs[0] + 1}):`, e.message)
+      errors.push(e.message)
+    }
+  }))
+  if (errors.length) {
+    const message = errors.find(m => m.includes(' 402')) ?? errors[0]
+    alertParent(`⚠️ בדיקת התשובות של ${KIDS[a.kid]} נכשלה${message.includes(' 402') ? ': נגמר הקרדיט ב-OpenRouter' : ''}.\nהתשובות נשמרו וייבדקו כשהדף ייפתח שוב.\n${message.slice(0, 150)}`)
+  }
+  const { score, pending } = save()
   if (!pending) lastTry.delete(a.id)
-  db.prepare('UPDATE assignments SET results = ?, score = ? WHERE id = ?').run(JSON.stringify(results), score, a.id)
   const graded = { ...a, results, score }
   notify(graded, pending)
   return graded
