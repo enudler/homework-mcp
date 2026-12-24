@@ -42,6 +42,7 @@ docker compose up -d --build
 - `compose.yaml` publishes no port. Traefik sends each kid's host name to the container, and the app reads the kid from the first label of the `Host` header.
 - The Traefik entry point must terminate TLS: the login cookie is marked `Secure` only when `X-Forwarded-Proto` is `https`.
 - The container runs as the `node` user, with a read-only root file system, `no-new-privileges`, a 256 MB memory limit and a `/health` check.
+- The image has its own Docker health check on `/health`, every 30 seconds.
 - Without Docker: `node --env-file=.env server.js`, behind any proxy that passes the original `Host` header.
 
 Connect an MCP gateway or client on the same private network:
