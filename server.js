@@ -119,8 +119,9 @@ async function gradeText(a, idxs) {
 }
 
 const RETRY_GAP_MS = 2 * 60_000
-// Long homework is graded in groups, so that each reply fits in max_tokens.
-const GROUP_SIZE = 8
+// Long homework is graded in groups, so that each reply fits in max_tokens. Why 4: about 235 tokens
+// per answer were measured, so a full group stays near half the limit.
+const GROUP_SIZE = 4
 const lastTry = new Map()
 
 // Also called when a result page is opened with text answers still ungraded, so a grader outage heals itself.

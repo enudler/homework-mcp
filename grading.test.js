@@ -12,8 +12,8 @@ Object.assign(process.env, fake)
 const { handler } = await import('./server.js')
 const { telegramText } = await import('./views.js')
 
-// The ticket's assumption for the size of one graded answer, not a measurement.
-const TOKENS_PER_ANSWER = 90
+// The measured size of one graded answer, in completion tokens (rounded).
+const TOKENS_PER_ANSWER = 235
 let requests = [], sent = [], behave = () => {}
 const indexes = r => r.items.map(x => x.i)
 
@@ -100,18 +100,18 @@ test.beforeEach(t => {
 })
 let clock = Date.now()
 
-test('25 written answers are graded in groups of 8, with one final report', async () => {
+test('25 written answers are graded in groups of 4, with one final report', async () => {
   const id = await create(texts(25), { passage: 'made-up passage' })
   const before = (await calls()) ?? 0
   await submit(id, answered(25))
   await settle()
-  assert.deepEqual(requests.map(indexes), [range(0, 8), range(8, 16), range(16, 24), [24]])
+  assert.deepEqual(requests.map(indexes), [...range(0, 6).map(n => range(4 * n, 4 * n + 4)), [24]])
   for (const r of requests) {
     assert.equal(r.body.max_tokens, 2000)
     assert.equal(r.passage, 'made-up passage')
   }
   assert.deepEqual(await scores(id), Array(25).fill(1))
-  assert.equal(await calls() - before, 4)
+  assert.equal(await calls() - before, 7)
   assert.equal(reports().length, 1)
   const a = await tool('get_assignment', { id })
   const parts = telegramText('Dana', {
@@ -121,8 +121,8 @@ test('25 written answers are graded in groups of 8, with one final report', asyn
   assert.deepEqual(sent, parts)
 })
 
-test('8 written answers make one request, choice-only homework makes none', async () => {
-  await submit(await create(texts(8)), answered(8))
+test('4 written answers make one request, choice-only homework makes none', async () => {
+  await submit(await create(texts(4)), answered(4))
   assert.equal(requests.length, 1)
   requests = []
   const id = await create([{ type: 'single', q: 'q', options: ['a', 'b'], correct: 0 }])
@@ -136,7 +136,7 @@ test('each group carries only its own pictures', async () => {
   const url = i => `data:image/jpeg;base64,/9j/${'A'.repeat((i - 5) * 4)}`
   const id = await create(range(0, 10).map(i => (photos.includes(i) ? { ...text(i), type: 'photo' } : text(i))))
   await submit(id, { ...answered(10), ...Object.fromEntries(photos.map(i => [`q${i}`, url(i)])) })
-  assert.deepEqual(requests.map(r => r.images), [[url(6), url(7)], [url(8)]])
+  assert.deepEqual(requests.map(r => r.images), [[], [url(6), url(7)], [url(8)]])
 })
 
 const failures = {
@@ -151,7 +151,7 @@ for (const [name, fail] of Object.entries(failures)) {
     behave = r => (r.items[0].i === 8 ? fail() : undefined)
     await submit(id, answered(20))
     await settle()
-    assert.deepEqual(await scores(id), [...Array(8).fill(1), ...Array(8).fill(null), ...Array(4).fill(1)])
+    assert.deepEqual(await scores(id), [...Array(8).fill(1), ...Array(4).fill(null), ...Array(8).fill(1)])
     assert.equal(alerts().length, 1)
     assert.equal(reports().length, 1)
 
@@ -165,7 +165,7 @@ for (const [name, fail] of Object.entries(failures)) {
     t.mock.timers.tick(61_000)
     await open(id)
     await settle()
-    assert.deepEqual(requests.map(indexes), [range(8, 16)])
+    assert.deepEqual(requests.map(indexes), [range(8, 12)])
     assert.deepEqual(await scores(id), Array(20).fill(1))
     assert.equal(reports().length, 1)
     assert.ok(!reports()[0].includes('⏳'))
@@ -188,8 +188,8 @@ test('a cut-off reply is logged as such and counted, and the other groups are sa
   await submit(id, answered(20))
   assert.equal(log.mock.callCount(), 1)
   assert.match(log.mock.calls[0].arguments.join(' '), /finish_reason "length"/)
-  assert.deepEqual(await scores(id), [...Array(8).fill(1), ...Array(8).fill(null), ...Array(4).fill(1)])
-  assert.equal(await calls() - before, 3)
+  assert.deepEqual(await scores(id), [...Array(8).fill(1), ...Array(4).fill(null), ...Array(8).fill(1)])
+  assert.equal(await calls() - before, 5)
 })
 
 test('a group is saved when it arrives, and the report waits for the last one', async () => {
@@ -199,12 +199,13 @@ test('a group is saved when it arrives, and the report waits for the last one', 
   behave = async r => { if (r.items[0].i === 8) await held }
   const done = submit(id, answered(20))
   try {
-    while (requests.length < 3) await settle()
+    for (let n = 0; n < 100 && requests.length < 5; n++) await settle()
+    assert.equal(requests.length, 5)
     await settle()
-    assert.deepEqual(await scores(id), [...Array(8).fill(1), ...Array(8).fill(null), ...Array(4).fill(1)])
+    assert.deepEqual(await scores(id), [...Array(8).fill(1), ...Array(4).fill(null), ...Array(8).fill(1)])
     assert.equal(sent.length, 0)
     assert.equal((await open(id)).status, 200)
-    assert.equal(requests.length, 3)
+    assert.equal(requests.length, 5)
   } finally {
     release()
   }
