@@ -91,10 +91,10 @@ There are no risky switches: every tool is always on, guarded by the bearer toke
 |---|---|---|
 | `list_kids` | Kids, their links, whether a login code and a school login are set, open and submitted counts | No |
 | `create_assignment` | A new assignment for one kid | Adds an assignment the kid sees at once |
-| `list_assignments` | One kid's assignments, newest first, with scores | No |
+| `list_assignments` | One kid's assignments, newest first, with scores: 20 by default (`limit`, up to 100), older ones with `before`, and the total | No |
 | `get_assignment` | Questions, scores, and the kid's answers with the grader's feedback | No |
 | `delete_assignment` | Deletes an assignment with its answers and photos | Deletes it, for good |
-| `get_stats` | Scores per kid and what grading has cost (tokens, USD) | No |
+| `get_stats` | Counts and averages per kid, the 20 newest scores, and what grading has cost (tokens, USD) | No |
 | `set_school_login` | Saves a kid's Ministry of Education user code and password, shown on their page behind a reveal. No tool reads them back | Saves or replaces the school login |
 | `reset_code` | Forgets a kid's login code and school login | Logs the kid's devices out; the next visit sets a new code |
 
@@ -137,7 +137,7 @@ To report a security issue, open a private security advisory on this repository.
 npm test
 ```
 
-There are no dependencies, so there is nothing to install. The tests use Node's test runner and an in-memory database, and make no network calls.
+There are no dependencies, so there is nothing to install. The tests use Node's test runner and a throwaway database, and make no network calls.
 
 ## License
 

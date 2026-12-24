@@ -43,6 +43,16 @@ const parse = row => row && {
 }
 const getAssignment = (id, kid) => parse(db.prepare('SELECT * FROM assignments WHERE id = ? AND kid = ?').get(id, kid))
 const listAssignments = kid => db.prepare('SELECT * FROM assignments WHERE kid = ? ORDER BY created_at DESC').all(kid).map(parse)
+// One page, newest first. rowid breaks ties between assignments created in the same millisecond.
+function pageAssignments(kid, limit, before) {
+  const cursor = before === null
+    ? { created_at: Number.MAX_SAFE_INTEGER, rowid: 0 }
+    : db.prepare('SELECT created_at, rowid FROM assignments WHERE id = ? AND kid = ?').get(before, kid)
+  if (!cursor) return
+  return db.prepare('SELECT * FROM assignments WHERE kid = ? AND (created_at, rowid) < (?, ?) ORDER BY created_at DESC, rowid DESC LIMIT ?')
+    .all(kid, cursor.created_at, cursor.rowid, limit).map(parse)
+}
+const countAssignments = kid => db.prepare('SELECT COUNT(*) AS n FROM assignments WHERE kid = ?').get(kid).n
 const photo = (id, i) => db.prepare('SELECT data FROM photos WHERE id = ? AND i = ?').get(id, i)?.data
 const schoolLogin = kid => db.prepare('SELECT username, password FROM school_logins WHERE kid = ?').get(kid)
 const urlFor = a => `https://${a.kid}.${BASE_DOMAIN}/a/${a.id}`
@@ -246,14 +256,30 @@ const TOOLS = {
   },
   list_assignments: {
     annotations: READ,
-    description: "List one kid's assignments, newest first, with scores. Use it with get_assignment to tailor the next assignment to what they got wrong. waiting is the number of answers still waiting for a grade; while it is above 0 the score is not final and does not count in the average.",
-    inputSchema: { type: 'object', required: ['kid'], properties: { kid: kidProp } },
-    run({ kid }) {
+    description: "List one kid's assignments, newest first, with scores: the 20 newest by default. A second text block gives total, the number of all their assignments. To go further back, pass the last id as before. Use it with get_assignment to tailor the next assignment to what they got wrong. waiting is the number of answers still waiting for a grade; while it is above 0 the score is not final and does not count in the average.",
+    inputSchema: {
+      type: 'object',
+      required: ['kid'],
+      properties: {
+        kid: kidProp,
+        limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
+        before: { type: 'string', description: "id of one of this kid's assignments; only older ones are returned" },
+      },
+    },
+    // run returns one value per content block: the list stays a plain array in the first, for existing callers.
+    blocks: true,
+    run({ kid, limit, before }) {
       knownKid(kid)
-      return listAssignments(kid).map(a => ({
+      limit ??= 20
+      before ??= null
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('limit must be a whole number from 1 to 100')
+      const page = before === null || typeof before === 'string' ? pageAssignments(kid, limit, before) : undefined
+      if (!page) throw new Error("before must be the id of one of this kid's assignments")
+      const list = page.map(a => ({
         id: a.id, title: a.title, subject: a.subject, questions: a.questions.length, url: urlFor(a),
         created: iso(a.created_at), submitted: iso(a.submitted_at), score: a.score, waiting: pendingCount(a),
       }))
+      return [list, { total: countAssignments(kid) }]
     },
   },
   get_assignment: {
@@ -283,7 +309,7 @@ const TOOLS = {
   },
   get_stats: {
     annotations: READ,
-    description: "Admin overview: each kid's scores, and what AI grading of free-text answers has cost (tokens and USD, as reported by OpenRouter). waiting is the number of answers still waiting for a grade, and an assignment with any is left out of average_score until it is graded.",
+    description: "Admin overview: each kid's counts and average score over all assignments, scores of at most the 20 most recently submitted, and what AI grading of free-text answers has cost (tokens and USD, as reported by OpenRouter). waiting is the number of answers still waiting for a grade, per kid over all assignments and on each score; an assignment with any is left out of average_score until it is graded.",
     inputSchema: { type: 'object', properties: {} },
     run() {
       const cost = db.prepare(`SELECT kid, COUNT(*) AS grading_calls, SUM(prompt_tokens) AS prompt_tokens,
@@ -301,7 +327,7 @@ const TOOLS = {
             submitted: done.length,
             waiting: done.reduce((sum, a) => sum + pendingCount(a), 0),
             average_score: scored.length ? Math.round(scored.reduce((sum, a) => sum + a.score, 0) / scored.length) : null,
-            scores: done.map(a => ({ title: a.title, subject: a.subject, score: a.score, waiting: pendingCount(a), submitted: new Date(a.submitted_at).toISOString() })),
+            scores: done.toSorted((a, b) => b.submitted_at - a.submitted_at).slice(0, 20).map(a => ({ title: a.title, subject: a.subject, score: a.score, waiting: pendingCount(a), submitted: new Date(a.submitted_at).toISOString() })),
             grading: cost.find(c => c.kid === kid) ?? null,
           }
         }),
@@ -353,7 +379,8 @@ function rpc(msg) {
     const tool = Object.hasOwn(TOOLS, msg.params?.name ?? '') && TOOLS[msg.params.name]
     if (!tool) return { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'unknown tool' } }
     try {
-      return reply({ content: [{ type: 'text', text: JSON.stringify(tool.run(msg.params.arguments ?? {})) }] })
+      const out = tool.run(msg.params.arguments ?? {})
+      return reply({ content: (tool.blocks ? out : [out]).map(v => ({ type: 'text', text: JSON.stringify(v) })) })
     } catch (e) {
       return reply({ content: [{ type: 'text', text: e.message }], isError: true })
     }
