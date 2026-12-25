@@ -47,6 +47,9 @@ fieldset{border:0;margin:0;padding:0;min-width:0}
 .hint{color:var(--soft);font-size:.85rem;margin:-.3rem 0 .5rem}
 .slot{display:flex;gap:.6rem;padding:.25rem 0}.slot .meta{flex:none;width:6.2rem}
 .shot{display:block;max-width:100%;border-radius:12px;margin:.6rem 0}
+.shot[hidden]{display:none}
+.photo .status{font-weight:600}
+.photo[data-state=failed] .status{color:var(--bad)}
 .passage{background:#fffdf6;border:1px solid var(--line);border-radius:16px;padding:1rem 1.1rem;margin:.7rem 0}
 .actions{display:flex;flex-wrap:wrap;gap:.7rem;margin-top:1.2rem}
 .score{display:flex;align-items:center;gap:1rem;margin:1rem 0}
@@ -153,14 +156,68 @@ ${a.passage ? `<div class="passage bidi">${esc(a.passage)}</div>` : ''}`
 
 const qtext = (q, i, tag, attrs = '') => `<${tag}${attrs} class="qt"><span class="n">${i + 1}.</span><span class="bidi">${esc(q.q)}</span></${tag}>`
 
-export function assignment(a) {
+// One photo answer: the chosen file is shrunk and saved on the server at once.
+const photoSlot = (a, i, { src, saved, busy, reload }) => `<div class="photo" data-url="/a/${a.id}/photo/${i}" data-busy="${busy}"${saved ? ' data-state="saved"' : ''}${reload ? ' data-reload' : ''}>
+<input type="file" id="p${i}" accept="image/*" class="noprint">
+<p class="status noprint" role="status">${saved ? 'התמונה נשמרה' : ''}</p>
+<button type="button" class="ghost noprint" hidden>לנסות שוב</button>
+<img class="shot" alt="" ${src ? `src="/a/${a.id}/photo/${i}" onerror="this.hidden=true"` : 'hidden'}>
+</div>`
+
+const PHOTO_SCRIPT = `
+for (const slot of document.querySelectorAll('.photo')) {
+  const inp = slot.querySelector('input'), status = slot.querySelector('.status'), retry = slot.querySelector('button'), img = slot.querySelector('img')
+  let blob
+  const show = (state, text) => {
+    slot.dataset.state = state
+    status.textContent = text
+    retry.hidden = state !== 'failed'
+    inp.disabled = state === 'sending'
+  }
+  const upload = async () => {
+    show('sending', slot.dataset.busy)
+    let code
+    try {
+      code = (await fetch(slot.dataset.url, { method: 'POST', headers: { 'Content-Type': 'image/jpeg' }, body: blob, signal: AbortSignal.timeout(90000) })).status
+    } catch {}
+    // Only 204 is success: an expired session redirects to the login page, which answers 200.
+    if (code === 204) {
+      show('saved', 'התמונה נשמרה')
+      if ('reload' in slot.dataset) location.reload()
+    } else if (code === 409) location.reload()
+    else show('failed', 'התמונה לא נשמרה. אפשר לנסות שוב, ואם זה לא עוזר, לרענן את הדף.')
+  }
+  retry.addEventListener('click', upload)
+  inp.addEventListener('change', async () => {
+    if (!inp.files[0]) return
+    const before = [slot.dataset.state || '', status.textContent]
+    // Already busy while the file is shrunk, so the homework cannot be sent without it.
+    show('sending', slot.dataset.busy)
+    try {
+      const bmp = await createImageBitmap(inp.files[0]), k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height))
+      const c = Object.assign(document.createElement('canvas'), { width: bmp.width * k, height: bmp.height * k })
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height)
+      const shrunk = await new Promise((resolve, reject) => c.toBlob(b => (b ? resolve(b) : reject()), 'image/jpeg', 0.8))
+      img.src = c.toDataURL('image/jpeg', 0.8)
+      img.hidden = false
+      blob = shrunk
+    } catch {
+      show(before[0], 'לא הצלחנו לקרוא את התמונה, אפשר לנסות לצלם שוב')
+      retry.hidden = before[0] !== 'failed'
+      return
+    }
+    await upload()
+  })
+}`
+
+export function assignment(a, saved = []) {
   const question = (q, i) => {
     if (q.type === 'text') {
       return `<div class="card q">${qtext(q, i, 'label', ` for="q${i}"`)}<textarea id="q${i}" name="q${i}" dir="auto" maxlength="5000"></textarea></div>`
     }
     if (q.type === 'photo') {
       return `<div class="card q">${qtext(q, i, 'label', ` for="p${i}"`)}<p class="hint">פותרים במחברת, מצלמים ומעלים את התמונה</p>
-<input type="file" id="p${i}" accept="image/*" class="noprint"><input type="hidden" name="q${i}"><img class="shot" alt="" hidden></div>`
+${photoSlot(a, i, { src: saved.includes(i), saved: saved.includes(i), busy: 'שולחים את התמונה…' })}</div>`
     }
     const kind = q.type === 'single' ? 'radio' : 'checkbox'
     return `<div class="card q"><fieldset>${qtext(q, i, 'legend')}
@@ -186,20 +243,16 @@ try {
     }
   }
 } catch {}
-const save = () => localStorage.setItem(key, JSON.stringify([...new FormData(f)].filter(([, v]) => !v.startsWith('data:'))))
+const save = () => localStorage.setItem(key, JSON.stringify([...new FormData(f)]))
 f.addEventListener('input', save)
-for (const inp of f.querySelectorAll('input[type=file]')) inp.addEventListener('change', async () => {
-  const hidden = inp.nextElementSibling, img = hidden.nextElementSibling
-  if (!inp.files[0]) return
-  try {
-    const bmp = await createImageBitmap(inp.files[0]), k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height))
-    const c = Object.assign(document.createElement('canvas'), { width: bmp.width * k, height: bmp.height * k })
-    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height)
-    hidden.value = img.src = c.toDataURL('image/jpeg', 0.8); img.hidden = false
-  } catch { alert('לא הצלחנו לקרוא את התמונה, אפשר לנסות לצלם שוב') }
-})
+${PHOTO_SCRIPT}
 f.addEventListener('submit', e => {
-  const left = total - names().size
+  const slots = [...document.querySelectorAll('.photo')]
+  if (slots.some(s => s.dataset.state === 'sending' || s.dataset.state === 'failed')) {
+    e.preventDefault()
+    return alert('יש תמונה שעוד לא נשמרה. כדאי לחכות רגע, או ללחוץ על "לנסות שוב".')
+  }
+  const left = total - names().size - slots.filter(s => s.dataset.state === 'saved').length
   const msg = (left ? 'נשארו ' + left + ' שאלות בלי תשובה. ' : '') + 'להגיש? אחרי ההגשה אי אפשר לשנות.'
   if (!confirm(msg)) return e.preventDefault()
   const b = document.getElementById('send'); b.disabled = true; b.textContent = 'בודקים את התשובות…'

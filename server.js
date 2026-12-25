@@ -54,6 +54,7 @@ function pageAssignments(kid, limit, before) {
 }
 const countAssignments = kid => db.prepare('SELECT COUNT(*) AS n FROM assignments WHERE kid = ?').get(kid).n
 const photo = (id, i) => db.prepare('SELECT data FROM photos WHERE id = ? AND i = ?').get(id, i)?.data
+const savedPhotos = id => db.prepare('SELECT i FROM photos WHERE id = ?').all(id).map(p => p.i)
 const storePhoto = (id, i, data) => db.prepare('INSERT OR REPLACE INTO photos (id, i, data) VALUES (?, ?, ?)').run(id, i, data)
 const schoolLogin = kid => db.prepare('SELECT username, password FROM school_logins WHERE kid = ?').get(kid)
 const urlFor = a => `https://${a.kid}.${BASE_DOMAIN}/a/${a.id}`
@@ -546,7 +547,7 @@ async function route(req, res) {
     // A page left open from before drafts still sends its photos in the form, as data URLs.
     const sent = a.questions.flatMap((q, i) => (q.type === 'photo' && answers[i] ? [[i, Buffer.from(answers[i].split(',')[1], 'base64')]] : []))
     // No await between reading the drafts and marking the assignment submitted.
-    const drafts = new Set([...db.prepare('SELECT i FROM photos WHERE id = ?').all(id), ...sent.map(([i]) => ({ i }))].map(p => p.i))
+    const drafts = new Set([...savedPhotos(id), ...sent.map(([i]) => i)])
     a.questions.forEach((q, i) => { if (q.type === 'photo') answers[i] = drafts.has(i) ? '📷 תמונה' : '' })
     const saved = db.prepare('UPDATE assignments SET submitted_at = ?, answers = ? WHERE id = ? AND submitted_at IS NULL')
       .run(Date.now(), JSON.stringify(answers), id).changes
@@ -556,7 +557,7 @@ async function route(req, res) {
     }
     return redirect(res, path)
   }
-  if (!a.submitted_at) return html(res, view.assignment(a))
+  if (!a.submitted_at) return html(res, view.assignment(a, savedPhotos(a.id)))
   const waiting = a.results?.some(r => r.score === null)
   if ((!a.results || waiting) && Date.now() - (lastTry.get(a.id) ?? 0) > RETRY_GAP_MS) a = await grade(a)
   // Deleted while it was being graded.

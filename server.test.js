@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
+import vm from 'node:vm'
 
 Object.assign(process.env, { SECRET: 's'.repeat(32), MCP_TOKEN: 't'.repeat(32), KIDS: 'dana:Dana,noam:Noam,kim:Kim,lee:Lee', BASE_DOMAIN: 'example.com', DB_PATH: ':memory:' })
 const { handler } = await import('./server.js')
@@ -235,4 +236,84 @@ test("another kid can neither read nor replace a photo, before or after submit",
   await call(`/a/${id}`, { method: 'POST', host: 'dana.example.com', headers: { cookie: dana }, body: new URLSearchParams() })
   await check()
   assert.equal(await upload(path, dana), 409)
+})
+
+// Runs the page's own inline script against just enough of a DOM.
+function runPage(html, { answer }) {
+  const element = (extra = {}) => {
+    const on = {}
+    return { dataset: {}, textContent: '', hidden: false, disabled: false, value: '', on, addEventListener: (type, fn) => { on[type] = fn }, ...extra }
+  }
+  const slots = [...html.matchAll(/<div class="photo" data-url="([^"]+)" data-busy="([^"]+)"( data-state="saved")?( data-reload)?>/g)].map(([, url, busy, saved, reload]) => {
+    const parts = { input: element({ files: [{}] }), '.status': element(), button: element({ hidden: true }), img: element({ hidden: true }) }
+    return element({ dataset: { url, busy, ...(saved && { state: 'saved' }), ...(reload !== undefined && { reload: '' }) }, querySelector: k => parts[k], parts })
+  })
+  const typed = element({ value: 'typed answer' })
+  const form = element({ querySelectorAll: () => [] })
+  const seen = { alerts: [], confirms: [], sent: [], reloads: 0 }
+  const canvas = { getContext: () => ({ drawImage() {} }), toBlob: done => done('made-up blob'), toDataURL: () => 'data:image/jpeg;base64,x' }
+  vm.runInNewContext(html.match(/<script>([\s\S]*)<\/script>/)[1], {
+    document: { getElementById: id => (id === 'f' ? form : element()), querySelectorAll: () => slots, createElement: () => canvas },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    FormData: class { *[Symbol.iterator]() { yield ['q1', typed.value] } },
+    createImageBitmap: async () => ({ width: 3000, height: 2000 }),
+    fetch: async (url, options) => { seen.sent.push([url, options.body]); return answer() },
+    AbortSignal,
+    location: { reload: () => { seen.reloads++ } },
+    alert: m => seen.alerts.push(m),
+    confirm: m => { seen.confirms.push(m); return true },
+  })
+  const submit = () => {
+    let blocked = false
+    form.on.submit({ preventDefault: () => { blocked = true } })
+    return !blocked
+  }
+  return { slot: slots[0], parts: slots[0].parts, typed, seen, submit }
+}
+
+test('the page script reports a failed upload, retries it, and blocks submit meanwhile', async () => {
+  const id = await photoHomework()
+  const cookie = await login('dana.example.com')
+  const html = await (await call(`/a/${id}`, { host: 'dana.example.com', headers: { cookie } })).text()
+  // A rejected fetch, a server error, and a redirect to the login page that was followed.
+  const answers = [() => { throw new TypeError('offline') }, () => ({ status: 500 }), () => ({ status: 200 })]
+  for (const failure of answers) {
+    let answer = failure
+    const { slot, parts, typed, seen, submit } = runPage(html, { answer: () => answer() })
+    await parts.input.on.change()
+    assert.equal(slot.dataset.state, 'failed')
+    assert.match(parts['.status'].textContent, /התמונה לא נשמרה/)
+    assert.equal(parts.button.hidden, false)
+    assert.equal(typed.value, 'typed answer')
+    assert.equal(submit(), false)
+    assert.equal(seen.alerts.length, 1)
+
+    let release
+    answer = () => new Promise(resolve => { release = resolve })
+    const retried = parts.button.on.click()
+    assert.equal(slot.dataset.state, 'sending')
+    assert.equal(parts.input.disabled, true)
+    assert.equal(submit(), false)
+    release({ status: 204 })
+    await retried
+    assert.equal(slot.dataset.state, 'saved')
+    assert.deepEqual(seen.sent, Array(2).fill([`/a/${id}/photo/0`, 'made-up blob']))
+    assert.equal(submit(), true)
+    // The text answer and the photo are both counted.
+    assert.ok(!seen.confirms[0].includes('נשארו'))
+    assert.equal(seen.reloads, 0)
+  }
+})
+
+test('after a reload the page shows the saved photo and counts it as answered', async () => {
+  const id = await photoHomework()
+  const cookie = await login('dana.example.com')
+  await upload(`/a/${id}/photo/0`, cookie)
+  const html = await (await call(`/a/${id}`, { host: 'dana.example.com', headers: { cookie } })).text()
+  assert.ok(html.includes(`src="/a/${id}/photo/0"`))
+  assert.ok(html.includes('>התמונה נשמרה<'))
+  const { slot, seen, submit } = runPage(html, { answer: () => ({ status: 409 }) })
+  assert.equal(slot.dataset.state, 'saved')
+  assert.equal(submit(), true)
+  assert.ok(!seen.confirms[0].includes('נשארו'))
 })
