@@ -1,5 +1,48 @@
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 
+// Arithmetic runs. In a right-to-left paragraph the browser reorders "12 - 5" to "5 - 12".
+const SP = '[ \\t\\u00a0]*'
+const NUM = '\\d+(?:[.,]\\d+)*[%₪°]?'
+// Not after a letter, a niqqud mark or a digit: the hyphen in "ב-5" and "בְּ-5" is not a minus.
+const ALONE = '(?<![\\p{L}\\p{M}\\p{N}])'
+const BLANK = `${ALONE}(?:\\?|_+|□)`
+const SIGN = `(?:${ALONE}[-+−])?`
+const TERM = `${SIGN}(?:\\(${SP})*${SIGN}(?:${NUM}|${BLANK})(?:${SP}\\))*`
+const SYM = '(?:&lt;|&gt;|[-+−–×÷*·/=≠≤≥<>^])'
+// ":" divides only when spaced alike on both sides, so "שאלה 3: 5 + 2" keeps its label outside.
+const OP = `(?:${SP}${SYM}+${SP}|[ \\t\\u00a0]+[:xX][ \\t\\u00a0]+|:)`
+// Other entities are matched whole, so the 39 in "&#39;" is never read as a number.
+const RUN = new RegExp(`&(?:amp|quot|#39);|${TERM}(?:${OP}${TERM})*(?:${SP}=)?`, 'gu')
+// A lone number, or an unspaced date, time, fraction or range, stays as it is.
+const PLAIN = /^(?:\?|_+|□|\d+(?:[.,]\d+)*[%₪°]?(?:[-–/.:]\d+(?:[.,]\d+)*[%₪°]?)*)$/
+const OPERATOR = /[-+−–×÷*·/:=≠≤≥<>^xX]|&[lg]t;/
+
+// Leaves the surrounding sentence's unmatched parentheses outside the run.
+function balance(run) {
+  let head = '', tail = ''
+  const count = c => run.split(c).length - 1
+  while (run.startsWith('(') && count('(') > count(')')) {
+    const [m] = run.match(/^\([ \t\u00a0]*/)
+    head += m
+    run = run.slice(m.length)
+  }
+  while (run.endsWith(')') && count(')') > count('(')) {
+    const [m] = run.match(/[ \t\u00a0]*\)$/)
+    tail = m + tail
+    run = run.slice(0, -m.length)
+  }
+  return [head, run, tail]
+}
+
+const isolate = (text, open, close) => text.replace(RUN, m => {
+  if (m.startsWith('&')) return m
+  const [head, run, tail] = balance(m)
+  return !OPERATOR.test(run) || PLAIN.test(run) ? m : head + open + run + close + tail
+})
+
+// For HTML element content: escapes, then isolates. Never for an attribute, <title> or <textarea>.
+const show = s => isolate(esc(s), '<bdi dir="ltr">', '</bdi>')
+
 const day = ms => new Date(ms).toLocaleDateString('he-IL', { timeZone: 'Asia/Jerusalem', day: 'numeric', month: 'numeric' })
 
 const CSS = `
@@ -110,8 +153,8 @@ export function home(name, rows, hasCalendar, login) {
   const row = a => `
 <a class="card ${a.submitted_at ? '' : 'todo'}" href="/a/${a.id}">
   <span class="grow">
-    <span class="title bidi">${esc(a.title)}</span><br>
-    <span class="chip">${esc(a.subject)}</span>
+    <span class="title bidi">${show(a.title)}</span><br>
+    <span class="chip">${show(a.subject)}</span>
     <span class="meta">${a.questions.length} שאלות · ${a.submitted_at ? `הוגש ${day(a.submitted_at)}` : `נוסף ${day(a.created_at)}`}</span>
   </span>
   ${a.submitted_at
@@ -144,14 +187,14 @@ ${days.map((d, n) => {
 
 const header = a => `
 <div class="top noprint"><a href="/">→ לכל המשימות</a></div>
-<span class="chip">${esc(a.subject)}</span>
-<h1 class="bidi">${esc(a.title)}</h1>
+<span class="chip">${show(a.subject)}</span>
+<h1 class="bidi">${show(a.title)}</h1>
 <p class="name-line">שם: ____________________ &nbsp; תאריך: ____________</p>
-${a.intro ? `<p class="bidi">${esc(a.intro)}</p>` : ''}
+${a.intro ? `<p class="bidi">${show(a.intro)}</p>` : ''}
 ${a.source_url ? `<p><a class="btn read" href="${esc(a.source_url)}" target="_blank" rel="noopener">📖 לקריאת הטקסט</a></p>` : ''}
-${a.passage ? `<div class="passage bidi">${esc(a.passage)}</div>` : ''}`
+${a.passage ? `<div class="passage bidi">${show(a.passage)}</div>` : ''}`
 
-const qtext = (q, i, tag, attrs = '') => `<${tag}${attrs} class="qt"><span class="n">${i + 1}.</span><span class="bidi">${esc(q.q)}</span></${tag}>`
+const qtext = (q, i, tag, attrs = '') => `<${tag}${attrs} class="qt"><span class="n">${i + 1}.</span><span class="bidi">${show(q.q)}</span></${tag}>`
 
 export function assignment(a) {
   const question = (q, i) => {
@@ -165,7 +208,7 @@ export function assignment(a) {
     const kind = q.type === 'single' ? 'radio' : 'checkbox'
     return `<div class="card q"><fieldset>${qtext(q, i, 'legend')}
 ${q.type === 'multi' ? '<p class="hint">אפשר לסמן יותר מתשובה אחת</p>' : ''}
-${q.options.map((o, j) => `<label class="opt"><input type="${kind}" name="q${i}" value="${j}"><span class="bidi">${esc(o)}</span></label>`).join('')}
+${q.options.map((o, j) => `<label class="opt"><input type="${kind}" name="q${i}" value="${j}"><span class="bidi">${show(o)}</span></label>`).join('')}
 </fieldset></div>`
   }
   return page(a.title, `${header(a)}
@@ -215,16 +258,16 @@ export function result(a) {
     const [cls, label] = verdict(r.score)
     let body
     if (q.type === 'text' || q.type === 'photo') {
-      body = `${q.type === 'photo' && ans ? `<img class="shot" alt="" src="/a/${a.id}/photo/${i}" onerror="this.hidden=true">` : `<div class="mine bidi">${ans ? esc(ans) : '<span class="meta">לא נכתבה תשובה</span>'}</div>`}
-${r.feedback ? `<p class="bidi">${esc(r.feedback)}</p>` : ''}
-${r.score !== null && r.score < 1 ? `<p class="meta">תשובה לדוגמה:</p><p class="bidi">${esc(q.answer)}</p>` : ''}`
+      body = `${q.type === 'photo' && ans ? `<img class="shot" alt="" src="/a/${a.id}/photo/${i}" onerror="this.hidden=true">` : `<div class="mine bidi">${ans ? show(ans) : '<span class="meta">לא נכתבה תשובה</span>'}</div>`}
+${r.feedback ? `<p class="bidi">${show(r.feedback)}</p>` : ''}
+${r.score !== null && r.score < 1 ? `<p class="meta">תשובה לדוגמה:</p><p class="bidi">${show(q.answer)}</p>` : ''}`
     } else {
       const picked = new Set(q.type === 'single' ? [ans] : ans)
       const right = new Set(q.type === 'single' ? [q.correct] : q.correct)
       body = q.options.map((o, j) => {
         const state = right.has(j) ? 'right' : picked.has(j) ? 'wrong' : ''
         const note = [picked.has(j) && 'הבחירה שלך', right.has(j) && 'התשובה הנכונה'].filter(Boolean).join(' · ')
-        return `<div class="opt ${state}"><span class="bidi">${esc(o)}</span>${note ? `<span class="meta" style="flex:none">${note}</span>` : ''}</div>`
+        return `<div class="opt ${state}"><span class="bidi">${show(o)}</span>${note ? `<span class="meta" style="flex:none">${note}</span>` : ''}</div>`
       }).join('')
     }
     return `<div class="card q">${qtext(q, i, 'div')}<div class="verdict ${cls}">${label}</div>${body}</div>`
