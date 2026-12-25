@@ -472,6 +472,7 @@ function sameOrigin(origin, host) {
 }
 
 // One photo, saved as soon as the child chooses it: a draft until the homework is submitted.
+// After that only an unreadable photo can be replaced, and only its question is graded again.
 async function upload(req, res, kid, id, i) {
   const find = () => {
     const a = getAssignment(id, kid)
@@ -484,8 +485,23 @@ async function upload(req, res, kid, id, i) {
   // Read again: it may have been submitted or deleted while the body arrived. No await from here to the write.
   const a = find()
   if (!a) return send(res, 404, 'not found')
-  if (a.submitted_at) return send(res, 409, 'already submitted')
-  storePhoto(id, i, data)
+  if (!a.submitted_at) {
+    storePhoto(id, i, data)
+    return send(res, 204, '')
+  }
+  if (!a.results?.[i].unreadable) return send(res, 409, 'already submitted')
+  // Waiting again, so a failed grading is retried like any other and a second upload is refused.
+  a.results[i] = { score: null }
+  db.exec('BEGIN')
+  try {
+    storePhoto(id, i, data)
+    db.prepare('UPDATE assignments SET results = ? WHERE id = ?').run(JSON.stringify(a.results), id)
+    db.exec('COMMIT')
+  } catch (e) {
+    db.exec('ROLLBACK')
+    throw e
+  }
+  await grade(a, [i])
   return send(res, 204, '')
 }
 

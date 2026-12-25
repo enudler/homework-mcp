@@ -270,8 +270,8 @@ export function result(a) {
     const [cls, label] = r.unreadable ? ['mid', '📷 צריך לצלם שוב'] : verdict(r.score)
     let body
     if (r.unreadable) {
-      body = `<img class="shot" alt="" src="/a/${a.id}/photo/${i}" onerror="this.hidden=true">
-${r.feedback ? `<p class="bidi">${esc(r.feedback)}</p>` : ''}`
+      body = `${r.feedback ? `<p class="bidi">${esc(r.feedback)}</p>` : ''}
+${photoSlot(a, i, { src: true, busy: 'בודקים את התמונה…', reload: true })}`
     } else if (q.type === 'text' || q.type === 'photo') {
       body = `${q.type === 'photo' && ans ? `<img class="shot" alt="" src="/a/${a.id}/photo/${i}" onerror="this.hidden=true">` : `<div class="mine bidi">${ans ? esc(ans) : '<span class="meta">לא נכתבה תשובה</span>'}</div>`}
 ${r.feedback ? `<p class="bidi">${esc(r.feedback)}</p>` : ''}
@@ -298,7 +298,7 @@ ${r.score !== null && r.score < 1 ? `<p class="meta">תשובה לדוגמה:</p
 </div>
 ${a.questions.map(question).join('')}
 <div class="actions noprint"><button type="button" class="ghost" onclick="print()">🖨 הדפסה</button></div>
-<script>localStorage.removeItem('draft:${a.id}')</script>`)
+<script>localStorage.removeItem('draft:${a.id}')${unreadable ? PHOTO_SCRIPT : ''}</script>`)
 }
 
 // Returns one or more messages, each under Telegram's 4096-character limit.

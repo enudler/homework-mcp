@@ -300,3 +300,129 @@ test('when every photo is unreadable the page does not say it is being checked',
   assert.ok(!html.includes('התשובות בבדיקה'))
   assert.match(html, /<strong>צריך לצלם שוב<\/strong>/)
 })
+
+const retake = (id, i = 0, fill = 100) => upload(id, i, jpeg(8, fill))
+
+test('a retake grades only that photo, then one final report goes out', async t => {
+  t.mock.method(console, 'error', () => {})
+  const id = await create([...photos(1), text(1)])
+  await upload(id, 0, jpeg(8, 0))
+  // One reply: the photo is unreadable and the text answer is left out, so it stays waiting.
+  behave = () => ({ ok: true, json: async () => ({ choices: [{ message: { content: '[{"i":0,"unreadable":true}]' } }] }) })
+  await submit(id, { q1: 'made-up answer' })
+  assert.deepEqual(await scores(id), [null, null])
+
+  requests = []
+  behave = () => {}
+  assert.equal((await retake(id)).status, 204)
+  assert.deepEqual(requests.map(indexes), [[0]])
+  assert.deepEqual(requests[0].images, [dataUrl(jpeg(8, 100))])
+  const got = await tool('get_assignment', { id })
+  assert.deepEqual([got.scores, got.score, got.unreadable], [[1, null], 100, []])
+
+  sent = []
+  t.mock.timers.tick(121_000)
+  await open(id)
+  await settle()
+  assert.equal(reports().length, 1)
+  assert.ok(!reports()[0].includes('לא סופי'))
+})
+
+test('a retake can be unreadable again, and a graded photo cannot be replaced', async () => {
+  behave = unreadable(0)
+  const id = await sendPhotos(1)
+  assert.equal((await retake(id)).status, 204)
+  assert.deepEqual((await tool('get_assignment', { id })).unreadable, [0])
+  behave = () => {}
+  assert.equal((await retake(id, 0, 101)).status, 204)
+  assert.deepEqual(await scores(id), [1])
+  requests = []
+  assert.equal((await retake(id, 0, 102)).status, 409)
+  assert.equal(requests.length, 0)
+  assert.equal((await call(`/a/${id}/photo/0`, { headers: { cookie } })).text, jpeg(8, 101).toString())
+  assert.equal(reports().length, 2)
+})
+
+for (const [name, fail] of Object.entries({ ...failures, 'HTTP 402': () => ({ ok: false, status: 402, text: async () => 'made-up error' }) })) {
+  test(`a retake whose grading fails with ${name} stays waiting and is tried again later`, async t => {
+    t.mock.method(console, 'error', () => {})
+    behave = unreadable(0)
+    const id = await sendPhotos(1)
+    behave = fail
+    assert.equal((await retake(id)).status, 204)
+    const got = await tool('get_assignment', { id })
+    assert.deepEqual([got.scores, got.waiting, got.unreadable], [[null], 1, []])
+    behave = () => {}
+    requests = []
+    t.mock.timers.tick(121_000)
+    await open(id)
+    assert.deepEqual(requests.map(indexes), [[0]])
+    assert.deepEqual(await scores(id), [1])
+  })
+}
+
+// Holds every grader reply until it is released.
+function hold() {
+  const release = []
+  behave = () => new Promise(resolve => release.push(resolve))
+  return release
+}
+const until = async n => {
+  for (let k = 0; k < 100 && requests.length < n; k++) await settle()
+  assert.equal(requests.length, n)
+}
+
+test('two retakes answered in reverse order keep both grades', async () => {
+  behave = unreadable(0, 1)
+  const id = await sendPhotos(2)
+  requests = []
+  sent = []
+  const release = hold()
+  const first = retake(id, 0)
+  await until(1)
+  const second = retake(id, 1)
+  await until(2)
+  assert.equal((await retake(id, 0)).status, 409)
+  // Opening the page meanwhile does not send them again.
+  await open(id)
+  assert.equal(requests.length, 2)
+  release[1]()
+  assert.equal((await second).status, 204)
+  assert.deepEqual(await scores(id), [null, 1])
+  release[0]()
+  assert.equal((await first).status, 204)
+  await settle()
+  assert.deepEqual(await scores(id), [1, 1])
+  assert.equal(reports().length, 1)
+})
+
+test('a retake while another group is still being graded overwrites nothing', async () => {
+  const id = await create(photos(8))
+  for (const i of range(0, 8)) await upload(id, i, jpeg(8, i))
+  let release
+  const held = new Promise(resolve => { release = resolve })
+  behave = async r => {
+    if (r.items[0].i === 4) await held
+    else return unreadable(0)(r)
+  }
+  const done = submit(id, {})
+  await until(2)
+  await settle()
+  behave = () => {}
+  assert.equal((await retake(id)).status, 204)
+  assert.deepEqual(await scores(id), [1, 1, 1, 1, null, null, null, null])
+  assert.equal(reports().length, 0)
+  release()
+  await done
+  await settle()
+  assert.deepEqual(await scores(id), Array(8).fill(1))
+  assert.equal(reports().length, 1)
+})
+
+test('the result page offers the retake, and reloads once it is saved', async () => {
+  behave = unreadable(0)
+  const id = await sendPhotos(1)
+  const html = await page(id)
+  assert.ok(html.includes(`data-url="/a/${id}/photo/0" data-busy="בודקים את התמונה…" data-reload`))
+  assert.match(html, /<script>[\s\S]*querySelectorAll\('\.photo'\)/)
+})

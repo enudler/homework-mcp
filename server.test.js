@@ -5,6 +5,7 @@ import vm from 'node:vm'
 
 Object.assign(process.env, { SECRET: 's'.repeat(32), MCP_TOKEN: 't'.repeat(32), KIDS: 'dana:Dana,noam:Noam,kim:Kim,lee:Lee', BASE_DOMAIN: 'example.com', DB_PATH: ':memory:' })
 const { handler } = await import('./server.js')
+const { result } = await import('./views.js')
 
 const server = http.createServer(handler).listen(0)
 test.after(() => server.close())
@@ -316,4 +317,19 @@ test('after a reload the page shows the saved photo and counts it as answered', 
   assert.equal(slot.dataset.state, 'saved')
   assert.equal(submit(), true)
   assert.ok(!seen.confirms[0].includes('נשארו'))
+})
+
+test('on the result page a saved retake, or one already taken, reloads the page', async () => {
+  const html = result({
+    id: 'x', title: 't', subject: 's', questions: [photoQuestion], answers: ['📷'], score: null, submitted_at: Date.now(),
+    results: [{ score: null, unreadable: true }],
+  })
+  for (const status of [204, 409]) {
+    const { parts, seen } = runPage(html, { answer: () => ({ status }) })
+    await parts.input.on.change()
+    assert.equal(seen.reloads, 1)
+  }
+  const { slot, seen, parts } = runPage(html, { answer: () => ({ status: 500 }) })
+  await parts.input.on.change()
+  assert.deepEqual([slot.dataset.state, seen.reloads], ['failed', 0])
 })
