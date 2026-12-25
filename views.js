@@ -166,28 +166,57 @@ const photoSlot = (a, i, { src, saved, busy, reload }) => `<div class="photo" da
 <img class="shot" alt="" ${src ? `src="/a/${a.id}/photo/${i}" onerror="this.hidden=true"` : 'hidden'}>
 </div>`
 
+// Children use old tablets: a browser function that may be missing has a fallback, or ends in the Hebrew message.
 const PHOTO_SCRIPT = `
-for (const slot of document.querySelectorAll('.photo')) {
+const photoSlots = [...document.querySelectorAll('.photo')]
+const unsent = s => s.dataset.state === 'sending' || s.dataset.state === 'failed'
+let reloadWanted = false
+// A reload would drop what another slot is sending or keeps for a retry, so the last one to finish reloads.
+const reloadWhenIdle = () => { if (reloadWanted && !photoSlots.some(unsent)) location.reload() }
+const post = (url, options) => {
+  if (typeof AbortSignal === 'function' && AbortSignal.timeout) return fetch(url, Object.assign(options, { signal: AbortSignal.timeout(90000) }))
+  return new Promise((resolve, reject) => {
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null
+    // Rejects by itself too: without AbortController, or where fetch ignores the signal.
+    const timer = setTimeout(() => { if (ctl) ctl.abort(); reject() }, 90000)
+    fetch(url, ctl ? Object.assign(options, { signal: ctl.signal }) : options)
+      .then(r => { clearTimeout(timer); resolve(r) }, e => { clearTimeout(timer); reject(e) })
+  })
+}
+const decode = file => typeof createImageBitmap === 'function' ? createImageBitmap(file) : new Promise((resolve, reject) => {
+  const reader = new FileReader(), picture = new Image()
+  picture.onload = () => resolve(picture)
+  picture.onerror = reader.onerror = reject
+  reader.onload = () => { picture.src = reader.result }
+  reader.readAsDataURL(file)
+})
+const jpeg = c => new Promise((resolve, reject) => {
+  if (c.toBlob) return c.toBlob(b => (b ? resolve(b) : reject()), 'image/jpeg', 0.8)
+  const bytes = atob(c.toDataURL('image/jpeg', 0.8).split(',')[1])
+  resolve(new Blob([Uint8Array.from(bytes, ch => ch.charCodeAt(0))], { type: 'image/jpeg' }))
+})
+for (const slot of photoSlots) {
   const inp = slot.querySelector('input'), status = slot.querySelector('.status'), retry = slot.querySelector('button'), img = slot.querySelector('img')
   let blob
   const show = (state, text) => {
     slot.dataset.state = state
     status.textContent = text
     retry.hidden = state !== 'failed'
-    inp.disabled = state === 'sending'
+    // A saved retake may wait here for the reload, and takes no other photo.
+    inp.disabled = state === 'sending' || (state === 'saved' && 'reload' in slot.dataset)
   }
   const upload = async () => {
     show('sending', slot.dataset.busy)
     let code
     try {
-      code = (await fetch(slot.dataset.url, { method: 'POST', headers: { 'Content-Type': 'image/jpeg' }, body: blob, signal: AbortSignal.timeout(90000) })).status
-    } catch {}
+      // Older browsers leave the session cookie out unless asked to send it.
+      code = (await post(slot.dataset.url, { method: 'POST', headers: { 'Content-Type': 'image/jpeg' }, body: blob, credentials: 'same-origin' })).status
+    } catch (e) {}
     // Only 204 is success: an expired session redirects to the login page, which answers 200.
-    if (code === 204) {
-      show('saved', 'התמונה נשמרה')
-      if ('reload' in slot.dataset) location.reload()
-    } else if (code === 409) location.reload()
-    else show('failed', 'התמונה לא נשמרה. אפשר לנסות שוב, ואם זה לא עוזר, לרענן את הדף.')
+    if (code !== 204 && code !== 409) return show('failed', 'התמונה לא נשמרה. אפשר לנסות שוב, ואם זה לא עוזר, לרענן את הדף.')
+    show('saved', 'התמונה נשמרה')
+    if (code === 409 || 'reload' in slot.dataset) reloadWanted = true
+    reloadWhenIdle()
   }
   retry.addEventListener('click', upload)
   inp.addEventListener('change', async () => {
@@ -196,14 +225,14 @@ for (const slot of document.querySelectorAll('.photo')) {
     // Already busy while the file is shrunk, so the homework cannot be sent without it.
     show('sending', slot.dataset.busy)
     try {
-      const bmp = await createImageBitmap(inp.files[0]), k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height))
+      const bmp = await decode(inp.files[0]), k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height))
       const c = Object.assign(document.createElement('canvas'), { width: bmp.width * k, height: bmp.height * k })
       c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height)
-      const shrunk = await new Promise((resolve, reject) => c.toBlob(b => (b ? resolve(b) : reject()), 'image/jpeg', 0.8))
+      const shrunk = await jpeg(c)
       img.src = c.toDataURL('image/jpeg', 0.8)
       img.hidden = false
       blob = shrunk
-    } catch {
+    } catch (e) {
       show(before[0], 'לא הצלחנו לקרוא את התמונה, אפשר לנסות לצלם שוב')
       retry.hidden = before[0] !== 'failed'
       return
@@ -244,17 +273,16 @@ try {
       if (el.type === 'radio' || el.type === 'checkbox') { if (el.value === v) el.checked = true } else el.value = v
     }
   }
-} catch {}
+} catch (e) {}
 const save = () => localStorage.setItem(key, JSON.stringify([...new FormData(f)]))
 f.addEventListener('input', save)
 ${PHOTO_SCRIPT}
 f.addEventListener('submit', e => {
-  const slots = [...document.querySelectorAll('.photo')]
-  if (slots.some(s => s.dataset.state === 'sending' || s.dataset.state === 'failed')) {
+  if (photoSlots.some(unsent)) {
     e.preventDefault()
     return alert('יש תמונה שעוד לא נשמרה. כדאי לחכות רגע, או ללחוץ על "לנסות שוב".')
   }
-  const left = total - names().size - slots.filter(s => s.dataset.state === 'saved').length
+  const left = total - names().size - photoSlots.filter(s => s.dataset.state === 'saved').length
   const msg = (left ? 'נשארו ' + left + ' שאלות בלי תשובה. ' : '') + 'להגיש? אחרי ההגשה אי אפשר לשנות.'
   if (!confirm(msg)) return e.preventDefault()
   const b = document.getElementById('send'); b.disabled = true; b.textContent = 'בודקים את התשובות…'

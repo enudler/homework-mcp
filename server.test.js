@@ -240,7 +240,7 @@ test("another kid can neither read nor replace a photo, before or after submit",
 })
 
 // Runs the page's own inline script against just enough of a DOM.
-function runPage(html, { answer }) {
+function runPage(html, { answer, globals = {}, canvas: fake }) {
   const element = (extra = {}) => {
     const on = {}
     return { dataset: {}, textContent: '', hidden: false, disabled: false, value: '', on, addEventListener: (type, fn) => { on[type] = fn }, ...extra }
@@ -253,23 +253,25 @@ function runPage(html, { answer }) {
   const form = element({ querySelectorAll: () => [] })
   const seen = { alerts: [], confirms: [], sent: [], reloads: 0 }
   const canvas = { getContext: () => ({ drawImage() {} }), toBlob: done => done('made-up blob'), toDataURL: () => 'data:image/jpeg;base64,x' }
-  vm.runInNewContext(html.match(/<script>([\s\S]*)<\/script>/)[1], {
-    document: { getElementById: id => (id === 'f' ? form : element()), querySelectorAll: () => slots, createElement: () => canvas },
+  const context = {
+    document: { getElementById: id => (id === 'f' ? form : element()), querySelectorAll: () => slots, createElement: () => fake ?? canvas },
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     FormData: class { *[Symbol.iterator]() { yield ['q1', typed.value] } },
     createImageBitmap: async () => ({ width: 3000, height: 2000 }),
-    fetch: async (url, options) => { seen.sent.push([url, options.body]); return answer() },
+    fetch: async (url, options) => { seen.sent.push([url, options.body]); return answer(options) },
     AbortSignal,
     location: { reload: () => { seen.reloads++ } },
     alert: m => seen.alerts.push(m),
     confirm: m => { seen.confirms.push(m); return true },
-  })
+    ...globals,
+  }
+  vm.runInNewContext(html.match(/<script>([\s\S]*)<\/script>/)[1], context)
   const submit = () => {
     let blocked = false
     form.on.submit({ preventDefault: () => { blocked = true } })
     return !blocked
   }
-  return { slot: slots[0], parts: slots[0].parts, typed, seen, submit }
+  return { slot: slots[0], parts: slots[0].parts, slots, typed, seen, submit }
 }
 
 test('the page script reports a failed upload, retries it, and blocks submit meanwhile', async () => {
@@ -332,4 +334,97 @@ test('on the result page a saved retake, or one already taken, reloads the page'
   const { slot, seen, parts } = runPage(html, { answer: () => ({ status: 500 }) })
   await parts.input.on.change()
   assert.deepEqual([slot.dataset.state, seen.reloads], ['failed', 0])
+})
+
+const retakePage = count => result({
+  id: 'x', title: 't', subject: 's', questions: Array(count).fill(photoQuestion), answers: Array(count).fill('📷'), score: null,
+  submitted_at: Date.now(), results: Array(count).fill({ score: null, unreadable: true }),
+})
+
+// A fetch that answers when the test says so, one release per request.
+function held() {
+  const release = []
+  return { release, answer: () => new Promise(resolve => release.push(status => resolve({ status }))) }
+}
+
+test('with two retakes on the page, the last one to finish reloads it', async () => {
+  for (const status of [204, 409]) {
+    const { release, answer } = held()
+    const { slots: [first, second], seen } = runPage(retakePage(2), { answer })
+    const sent = [first, second].map(s => s.parts.input.on.change())
+    await new Promise(resolve => setImmediate(resolve))
+    release[0](status)
+    await sent[0]
+    assert.equal(seen.reloads, 0)
+    assert.deepEqual([first.dataset.state, first.parts['.status'].textContent, first.parts.input.disabled], ['saved', 'התמונה נשמרה', true])
+    assert.equal(second.dataset.state, 'sending')
+    release[1](status)
+    await sent[1]
+    assert.equal(seen.reloads, 1)
+  }
+})
+
+test('a failed retake holds the reload until its retry succeeds', async () => {
+  for (const status of [204, 409]) {
+    let next = 500
+    const { slots: [first, second], seen } = runPage(retakePage(2), { answer: () => ({ status: next }) })
+    await second.parts.input.on.change()
+    next = status
+    await first.parts.input.on.change()
+    assert.deepEqual([first.dataset.state, second.dataset.state, seen.reloads], ['saved', 'failed', 0])
+    assert.equal(second.parts.button.hidden, false)
+    await second.parts.button.on.click()
+    assert.equal(seen.reloads, 1)
+  }
+})
+
+test('without AbortSignal.timeout an upload is still sent, and still times out', async () => {
+  for (const Controller of [AbortController, undefined]) {
+    for (const AbortSignal of [undefined, {}]) {
+      const timers = []
+      let reply = () => ({ status: 204 }), options
+      const { slot, parts, seen } = runPage(retakePage(1), {
+        answer: o => { options = o; return reply() },
+        globals: { AbortSignal, AbortController: Controller, setTimeout: (fn, ms) => timers.push({ fn, ms }), clearTimeout: n => { timers[n - 1].cleared = true } },
+      })
+      await parts.input.on.change()
+      assert.deepEqual([slot.dataset.state, seen.reloads, options.credentials], ['saved', 1, 'same-origin'])
+      assert.deepEqual([timers[0].ms, timers[0].cleared], [90000, true])
+      // No answer at all, from a fetch that ignores the signal.
+      reply = () => new Promise(() => {})
+      const sent = parts.input.on.change()
+      await new Promise(resolve => setImmediate(resolve))
+      timers[1].fn()
+      await sent
+      assert.equal(slot.dataset.state, 'failed')
+      assert.match(parts['.status'].textContent, /התמונה לא נשמרה/)
+      assert.equal(options.signal?.aborted, Controller && true)
+    }
+  }
+})
+
+test('without createImageBitmap or toBlob the photo is shrunk another way, and without fetch the child is told', async () => {
+  const canvas = { getContext: () => ({ drawImage() {} }), toDataURL: () => `data:image/jpeg;base64,${JPEG.toString('base64')}` }
+  const old = readable => ({
+    createImageBitmap: undefined, atob, Blob,
+    FileReader: class { readAsDataURL() { this.result = 'data:made-up'; this.onload() } },
+    Image: class { width = 3000; height = 2000; set src(_) { readable ? this.onload() : this.onerror() } },
+  })
+  const run = globals => runPage(retakePage(1), { answer: () => ({ status: 204 }), canvas, globals })
+
+  const sent = run(old(true))
+  await sent.slot.parts.input.on.change()
+  assert.equal(sent.slot.dataset.state, 'saved')
+  assert.equal(sent.seen.sent[0][1].type, 'image/jpeg')
+  assert.deepEqual(Buffer.from(await sent.seen.sent[0][1].arrayBuffer()), JPEG)
+
+  const broken = run(old(false))
+  await broken.slot.parts.input.on.change()
+  assert.match(broken.slot.parts['.status'].textContent, /לא הצלחנו לקרוא/)
+  assert.equal(broken.seen.sent.length, 0)
+
+  const offline = run({ ...old(true), fetch: undefined })
+  await offline.slot.parts.input.on.change()
+  assert.equal(offline.slot.dataset.state, 'failed')
+  assert.match(offline.slot.parts['.status'].textContent, /התמונה לא נשמרה/)
 })
