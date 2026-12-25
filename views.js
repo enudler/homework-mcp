@@ -42,6 +42,8 @@ const isolate = (text, open, close) => text.replace(RUN, m => {
 
 // For HTML element content: escapes, then isolates. Never for an attribute, <title> or <textarea>.
 const show = s => isolate(esc(s), '<bdi dir="ltr">', '</bdi>')
+// For plain text (tab title, Telegram): Unicode LRI ... PDI instead of markup. Does not escape.
+const showPlain = s => isolate(String(s ?? ''), '\u2066', '\u2069')
 
 const day = ms => new Date(ms).toLocaleDateString('he-IL', { timeZone: 'Asia/Jerusalem', day: 'numeric', month: 'numeric' })
 
@@ -119,7 +121,7 @@ const page = (title, body) => `<!doctype html>
 <html lang="he" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex">
-<title>${esc(title)}</title><style>${CSS}</style></head>
+<title>${esc(showPlain(title))}</title><style>${CSS}</style></head>
 <body><main>${body}</main></body></html>`
 
 const tone = score => (score >= 85 ? 'ok' : score >= 60 ? 'mid' : 'bad')
@@ -295,14 +297,14 @@ export function telegramText(name, a, url) {
     else { earned += s * q.points; total += q.points }
     const mark = s === null ? '⏳' : s === 1 ? '✅' : s === 0 ? '❌' : '🟡'
     const got = s === null ? 'עוד לא נבדק' : `${num(s * q.points)} מתוך ${q.points} נק'`
-    const lines = [`${mark} שאלה ${i + 1} · ${got}`, q.q.slice(0, 150)]
-    lines.push(`✍️ התשובה שניתנה: ${String(q.options ? pick(q, a.answers[i]) : a.answers[i] || '—').slice(0, 300)}`)
-    if (s !== 1) lines.push(`🎯 התשובה הנכונה: ${String(q.options ? pick(q, q.correct) : q.answer).slice(0, 300)}`)
-    if (feedback) lines.push(`💬 ${feedback}`)
+    const lines = [`${mark} שאלה ${i + 1} · ${got}`, showPlain(q.q.slice(0, 150))]
+    lines.push(`✍️ התשובה שניתנה: ${showPlain(String(q.options ? pick(q, a.answers[i]) : a.answers[i] || '—').slice(0, 300))}`)
+    if (s !== 1) lines.push(`🎯 התשובה הנכונה: ${showPlain(String(q.options ? pick(q, q.correct) : q.answer).slice(0, 300))}`)
+    if (feedback) lines.push(`💬 ${showPlain(feedback)}`)
     return lines.join('\n')
   })
   const head = [
-    `📝 ${name} · הוגש: ${a.title} (${a.subject})`,
+    `📝 ${name} · הוגש: ${showPlain(a.title)} (${showPlain(a.subject)})`,
     `ציון: ${a.score ?? '—'}${pending ? ` (זמני, ${pending} שאלות עוד לא נבדקו)` : ''}`,
     total ? `חישוב: ${num(earned)} נקודות מתוך ${num(total)} = ${a.score}%` : '',
     'בחירה מרובה: כל בחירה נכונה מוסיפה וכל בחירה שגויה מורידה. שאלה פתוחה או תמונה: הבודק נותן 0, חצי או מלא.',

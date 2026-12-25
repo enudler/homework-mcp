@@ -67,3 +67,35 @@ test('a long run of digits, operators and parentheses is quick', () => {
   for (const text of ['1+(2)-'.repeat(900), '('.repeat(5000) + '1+1', '1+1' + ')'.repeat(5000), '1' + ' '.repeat(5000), '9'.repeat(5000)]) shown(text)
   assert.ok(Date.now() - started < 3000)
 })
+
+const iso = s => `\u2066${s}\u2069`
+
+test('the tab title uses isolate characters, not markup', () => {
+  const a = make({ title: 'תרגיל 12 - 5' })
+  for (const html of [assignment(a), result(a)]) assert.ok(html.includes(`<title>תרגיל ${iso('12 - 5')}</title>`))
+})
+
+test('the Telegram report isolates arithmetic and leaves the link alone', () => {
+  const url = 'https://dana.example.com/a/1-2'
+  const a = make({
+    title: 'title 1 + 1', subject: 'subject 2 + 2',
+    questions: [
+      { type: 'single', q: 'question 5 > 3', options: ['option 6 < 7', '-5'], correct: 0, points: 1 },
+      { type: 'text', q: '20 : 4 + 3 = ?', answer: '1/2 + 3/4', points: 1 },
+    ],
+    answers: [1, 'answer 8 + 8'], results: [{ score: 0 }, { score: 0, feedback: 'feedback 9 + 9' }],
+  })
+  const text = telegramText('Dana', a, url).join('\n')
+  for (const run of ['1 + 1', '2 + 2', '5 > 3', '6 < 7', '-5', '20 : 4 + 3 = ?', '1/2 + 3/4', '8 + 8', '9 + 9']) assert.ok(text.includes(iso(run)), run)
+  assert.ok(text.split('\n').includes(url))
+  assert.ok(!text.includes('<bdi'))
+})
+
+test('an expression cut by the Telegram slice keeps its marks in pairs', () => {
+  const long = '1 + '.repeat(200)
+  const a = make({ questions: [{ type: 'text', q: long, answer: long, points: 1 }], answers: [long] })
+  const text = telegramText('Dana', a, 'https://dana.example.com/a/1').join('\n')
+  const count = c => text.split(c).length - 1
+  assert.equal(count('\u2066'), 3)
+  assert.equal(count('\u2069'), 3)
+})
