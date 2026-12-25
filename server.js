@@ -134,13 +134,20 @@ const RETRY_GAP_MS = 2 * 60_000
 const GROUP_SIZE = 4
 const lastTry = new Map()
 
+// What is known before the grader answers: choice questions are graded, written answers wait, empty ones score 0.
+const initialResults = a => a.questions.map((q, i) =>
+  !written(q) ? { score: gradeChoice(q, a.answers[i]) } : a.answers[i] ? { score: null } : { score: 0 })
+
 // Also called when a result page is opened with text answers still ungraded, so a grader outage heals itself.
 async function grade(a) {
   lastTry.set(a.id, Date.now())
-  const results = a.results ?? a.questions.map((q, i) =>
-    !written(q) ? { score: gradeChoice(q, a.answers[i]) } : a.answers[i] ? { score: null } : { score: 0 })
+  const results = a.results ?? initialResults(a)
   const open = results.flatMap((r, i) => (r.score === null ? [i] : []))
   const save = () => {
+    // The parent may have corrected a question while the grader was answering: the correction wins.
+    // No await before the UPDATE, so nothing can be written in between.
+    const stored = db.prepare('SELECT results FROM assignments WHERE id = ?').get(a.id)?.results
+    if (stored) JSON.parse(stored).forEach((r, i) => { if (r.correction) results[i] = r })
     const summary = summarize(a.questions, results)
     db.prepare('UPDATE assignments SET results = ?, score = ? WHERE id = ?').run(JSON.stringify(results), summary.score, a.id)
     return summary
