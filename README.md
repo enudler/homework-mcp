@@ -7,6 +7,7 @@ Lets a parent's AI assistant set homework for their kids, and gives each kid a s
 - The assistant writes assignments for one kid: pick-one, pick-all-that-apply, free-text, or a photo of notebook work.
 - Each kid opens their own host name (`<slug>.<BASE_DOMAIN>`), signs in with a code, and answers on screen or prints the page.
 - Choice questions are graded in the app. Text and photo answers are graded by an LLM (through OpenRouter) against the model answer the assistant wrote.
+- Each photo is saved on the server as soon as it is chosen. If the grader cannot read one, it gets no score and the kid can replace just that photo.
 - The score can be sent to the parent on Telegram.
 - The assistant reads past answers and scores to fit the next assignment to what the kid got wrong.
 - Optional: a weekly calendar page per kid, and links to the school learning sites (Galim, Ofek) with the kid's school login behind a reveal.
@@ -78,7 +79,7 @@ Kid codes never go through the chat: the kid types them on their page. The schoo
 | `OPENROUTER_API_KEY` | none | Grades text and photo answers. Without it they stay "waiting for review" and, if Telegram is set, a "grading failed" alert is sent at most once an hour |
 | `OPENROUTER_MODEL` | `anthropic/claude-haiku-5.5` | Grading model |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | none | Where scores and grading failures are sent. Without both, nothing is sent |
-| `PHOTO_RETENTION_DAYS` | `30` | Notebook photos are deleted this many days after submission, once every answer is graded. Checked at start and daily. `0` keeps them |
+| `PHOTO_RETENTION_DAYS` | `30` | Notebook photos are deleted this many days after submission, once every answer is graded (an unreadable photo counts as not graded until it is retaken). Checked at start and daily. `0` keeps them |
 | `CALENDAR_URL` | none | Adds a weekly calendar page per kid. The app calls `GET <CALENDAR_URL>/week.json?who=<slug>` and expects `[{date, items: [{time, end, icon, title, shared}]}]`. Shared items with a time (the parents' appointments) are hidden |
 | `DB_PATH` | `data/homework.db` | SQLite file |
 | `PORT` | `3000` | HTTP port |
@@ -104,20 +105,20 @@ The kid's answers and the feedback on them come back under `untrusted_child_text
 
 **Stored** in the SQLite file (`data/`, the `homework-data` volume), unencrypted:
 - assignments, the kid's answers, scores and grader feedback, kept until `delete_assignment`;
-- notebook photos, deleted as `PHOTO_RETENTION_DAYS` says;
+- notebook photos, stored as soon as they are chosen. Drafts are kept until the homework is submitted and then as `PHOTO_RETENTION_DAYS` says. An unreadable photo keeps all the photos of its assignment until it is retaken. Drafts of homework never submitted stay until `delete_assignment`;
 - login codes as salted scrypt hashes;
 - each kid's school user code and password, in plain text, because the page has to show them;
 - grading cost per call (tokens, USD).
 
 Deleted rows are overwritten in the file (`secure_delete`), not just unlinked.
 
-**Sent to OpenRouter** when a text or photo answer is graded: the subject, the reading passage, the questions, the model answers, the kid's text and photos. The kid's name is not sent. If grading fails, the answers are kept and graded again when the result page is opened, at most every two minutes.
+**Sent to OpenRouter** when a text or photo answer is graded: the subject, the reading passage, the questions, the model answers, the kid's text and photos, including retaken ones. The kid's name is not sent. If grading fails, the answers are kept and graded again when the result page is opened, at most every two minutes.
 
 **Sent to Telegram** when a submission is graded: the kid's name, the assignment title, the questions, the kid's answers, the feedback, the score and the link.
 
 **Logs** hold assignment ids and error text, with a stack trace for unexpected errors. When grading fails, the log line and the Telegram alert can carry up to 200 characters of the provider's error reply.
 
-**On the kid's device:** draft answers stay in the browser's `localStorage` until the assignment is sent (logging out does not clear them), and photos shown on a result page are cached for a day.
+**On the kid's device:** draft typed and chosen answers stay in the browser's `localStorage` until the assignment is sent (logging out does not clear them). Photos are not stored or cached on the device by the app.
 
 **Guards:**
 - `/mcp` needs the bearer token, compared in constant time, and is never served on a kid host name. Both secrets must be 32+ characters or the app does not start.
