@@ -152,3 +152,44 @@ test('an old assignment with waiting answers is counted, outside the average and
   assert.equal(got.scores.length, 20)
   assert.ok(got.scores.every(s => s.waiting === 0 && s.score === 80))
 })
+
+test('deleting or submitting while a photo is still arriving leaves no orphan and changes nothing', async () => {
+  const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0])
+  const request = (path, headers, body) => new Promise((resolve, reject) => {
+    const req = http.request({ port: server.address().port, path, method: 'POST', headers: { host: 'noam.example.com', ...headers } }, res => {
+      res.resume().on('end', () => resolve(res))
+    })
+    req.on('error', reject).end(body)
+  })
+  const cookie = (await request('/login', {}, 'code=secret-code')).headers['set-cookie'][0].split(';')[0]
+  const make = async () => JSON.parse((await call('create_assignment', { kid: 'noam', title: 't', subject: 's', questions: [{ type: 'photo', q: 'q', answer: 'a' }] })).content[0].text).id
+  const upload = (id, body = JPEG) => request(`/a/${id}/photo/0`, { cookie, 'content-type': 'image/jpeg' }, body)
+  const rows = id => db.prepare('SELECT data FROM photos WHERE id = ?').all(id).map(r => Buffer.from(r.data))
+  // Headers now, body later: the first checks pass before the assignment changes.
+  const slowUpload = async (id, change) => {
+    let req
+    const status = new Promise((resolve, reject) => {
+      req = http.request({ port: server.address().port, path: `/a/${id}/photo/0`, method: 'POST', headers: { host: 'noam.example.com', cookie, 'content-type': 'image/jpeg', 'content-length': JPEG.length + 1 } }, res => resolve(res.resume().statusCode))
+      req.on('error', reject).flushHeaders()
+    })
+    await new Promise(r => setTimeout(r, 100))
+    await change()
+    req.end(Buffer.concat([JPEG, Buffer.from([9])]))
+    return status
+  }
+
+  const deleted = await make()
+  assert.equal((await upload(deleted)).statusCode, 204)
+  assert.equal(rows(deleted).length, 1)
+  await call('delete_assignment', { id: deleted })
+  assert.equal(rows(deleted).length, 0)
+
+  const gone = await make()
+  assert.equal(await slowUpload(gone, () => call('delete_assignment', { id: gone })), 404)
+  assert.equal(rows(gone).length, 0)
+
+  const sent = await make()
+  await upload(sent)
+  assert.equal(await slowUpload(sent, () => request(`/a/${sent}`, { cookie }, '')), 409)
+  assert.deepEqual(rows(sent), [JPEG])
+})

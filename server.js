@@ -54,6 +54,7 @@ function pageAssignments(kid, limit, before) {
 }
 const countAssignments = kid => db.prepare('SELECT COUNT(*) AS n FROM assignments WHERE kid = ?').get(kid).n
 const photo = (id, i) => db.prepare('SELECT data FROM photos WHERE id = ? AND i = ?').get(id, i)?.data
+const storePhoto = (id, i, data) => db.prepare('INSERT OR REPLACE INTO photos (id, i, data) VALUES (?, ?, ?)').run(id, i, data)
 const schoolLogin = kid => db.prepare('SELECT username, password FROM school_logins WHERE kid = ?').get(kid)
 const urlFor = a => `https://${a.kid}.${BASE_DOMAIN}/a/${a.id}`
 const iso = at => at && new Date(at).toISOString()
@@ -421,20 +422,21 @@ async function mcp(req, res) {
 
 // ---- HTTP
 
-async function readBody(req, max = 1e6) {
+async function readBytes(req, max) {
   const chunks = []
   let size = 0
   for await (const c of req) {
     if ((size += c.length) > max) throw Object.assign(new Error('too large'), { status: 413 })
     chunks.push(c)
   }
-  return Buffer.concat(chunks).toString()
+  return Buffer.concat(chunks)
 }
+const readBody = async (req, max = 1e6) => (await readBytes(req, max)).toString()
 const send = (res, status, body, headers = {}) =>
   res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff', ...headers }).end(body)
 const json = (res, status, body) => send(res, status, JSON.stringify(body), { 'Content-Type': 'application/json' })
 // The pages use inline scripts and handlers, so the policy's job is: nothing from other origins, no framing, forms post home only.
-const CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+const CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 const html = (res, body, status = 200) => send(res, status, body, {
   'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
   'Content-Security-Policy': CSP, 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'same-origin',
@@ -464,6 +466,24 @@ function sameOrigin(origin, host) {
   } catch {
     return false
   }
+}
+
+// One photo, saved as soon as the child chooses it: a draft until the homework is submitted.
+async function upload(req, res, kid, id, i) {
+  const find = () => {
+    const a = getAssignment(id, kid)
+    return a?.questions[i]?.type === 'photo' ? a : undefined
+  }
+  if (!find()) return send(res, 404, 'not found')
+  if (req.headers['content-type'] !== 'image/jpeg') return send(res, 400, 'not a JPEG')
+  const data = await readBytes(req, 3e6)
+  if (data[0] !== 0xff || data[1] !== 0xd8 || data[2] !== 0xff) return send(res, 400, 'not a JPEG')
+  // Read again: it may have been submitted or deleted while the body arrived. No await from here to the write.
+  const a = find()
+  if (!a) return send(res, 404, 'not found')
+  if (a.submitted_at) return send(res, 409, 'already submitted')
+  storePhoto(id, i, data)
+  return send(res, 204, '')
 }
 
 async function route(req, res) {
@@ -513,20 +533,25 @@ async function route(req, res) {
 
   const shot = path.match(/^\/a\/([\w-]+)\/photo\/(\d+)$/)
   if (shot) {
+    if (post) return upload(req, res, kid, shot[1], Number(shot[2]))
     const data = getAssignment(shot[1], kid) && photo(shot[1], Number(shot[2]))
-    return data ? send(res, 200, data, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=86400' }) : send(res, 404, 'not found')
+    // Never cached: the photo can be replaced under the same address.
+    return data ? send(res, 200, data, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store' }) : send(res, 404, 'not found')
   }
   const id = path.match(/^\/a\/([\w-]+)$/)?.[1]
   let a = id && getAssignment(id, kid)
   if (!a) return send(res, 404, 'not found')
   if (post) {
     const answers = readAnswers(a.questions, new URLSearchParams(await readBody(req, 8e6)))
-    const photos = a.questions.flatMap((q, i) => (q.type === 'photo' && answers[i] ? [[i, Buffer.from(answers[i].split(',')[1], 'base64')]] : []))
-    for (const [i] of photos) answers[i] = '📷 תמונה'
+    // A page left open from before drafts still sends its photos in the form, as data URLs.
+    const sent = a.questions.flatMap((q, i) => (q.type === 'photo' && answers[i] ? [[i, Buffer.from(answers[i].split(',')[1], 'base64')]] : []))
+    // No await between reading the drafts and marking the assignment submitted.
+    const drafts = new Set([...db.prepare('SELECT i FROM photos WHERE id = ?').all(id), ...sent.map(([i]) => ({ i }))].map(p => p.i))
+    a.questions.forEach((q, i) => { if (q.type === 'photo') answers[i] = drafts.has(i) ? '📷 תמונה' : '' })
     const saved = db.prepare('UPDATE assignments SET submitted_at = ?, answers = ? WHERE id = ? AND submitted_at IS NULL')
       .run(Date.now(), JSON.stringify(answers), id).changes
     if (saved) {
-      for (const [i, data] of photos) db.prepare('INSERT OR REPLACE INTO photos (id, i, data) VALUES (?, ?, ?)').run(id, i, data)
+      for (const [i, data] of sent) storePhoto(id, i, data)
       await grade(getAssignment(id, kid))
     }
     return redirect(res, path)

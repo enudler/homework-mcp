@@ -223,3 +223,17 @@ test('when every group fails there is one alert, and it names the credit problem
   assert.equal(alerts().length, 1)
   assert.match(alerts()[0], /נגמר הקרדיט/)
 })
+
+const jpeg = (size, fill) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(size - 3, fill)])
+const dataUrl = buf => `data:image/jpeg;base64,${buf.toString('base64')}`
+const upload = (id, i, body) => call(`/a/${id}/photo/${i}`, { method: 'POST', headers: { cookie, 'content-type': 'image/jpeg' }, body })
+const photos = n => range(0, n).map(i => ({ ...text(i), type: 'photo' }))
+
+test('ten 1 MB photos are saved one by one, submitted and graded, each group with its own', async () => {
+  const id = await create(photos(10))
+  const files = range(0, 10).map(i => jpeg(1_000_000, i))
+  for (const [i, file] of files.entries()) assert.equal((await upload(id, i, file)).status, 204)
+  assert.equal((await submit(id, {})).status, 303)
+  assert.deepEqual(await scores(id), Array(10).fill(1))
+  assert.deepEqual(requests.map(r => r.images), [files.slice(0, 4), files.slice(4, 8), files.slice(8)].map(g => g.map(dataUrl)))
+})

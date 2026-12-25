@@ -180,3 +180,59 @@ test('initialize answers only with a protocol version the server supports', asyn
   for (const v of ['2025-06-18', '2025-03-26', '2024-11-05']) assert.equal(await answered(v), v)
   for (const v of ['1999-01-01', '2099-01-01', 5, undefined]) assert.equal(await answered(v), '2025-06-18')
 })
+
+const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3])
+const photoQuestion = { type: 'photo', q: 'q', answer: 'a' }
+const upload = (path, cookie, body = JPEG, headers = {}, host = 'dana.example.com') => new Promise((resolve, reject) => {
+  const req = http.request({ port: server.address().port, path, method: 'POST', headers: { host, cookie, 'content-type': 'image/jpeg', 'content-length': body.length, ...headers } }, res => resolve(res.resume().statusCode))
+  req.on('error', reject).end(body)
+})
+const image = (path, cookie, host = 'dana.example.com') => new Promise((resolve, reject) => {
+  http.get({ port: server.address().port, path, headers: { host, cookie } }, async res => {
+    resolve({ status: res.statusCode, cache: res.headers['cache-control'], data: Buffer.concat(await res.toArray()) })
+  }).on('error', reject)
+})
+const photoHomework = async () => (await tool('create_assignment', { kid: 'dana', title: 't', subject: 's', questions: [photoQuestion, { type: 'text', q: 'q', answer: 'a' }] })).id
+
+test('a chosen photo is saved at once, served uncached, and replaced by the next one', async () => {
+  const id = await photoHomework(), path = `/a/${id}/photo/0`
+  const cookie = await login('dana.example.com')
+  const open = () => call(`/a/${id}`, { host: 'dana.example.com', headers: { cookie } })
+  assert.match((await open()).headers.get('content-security-policy'), /connect-src 'self'/)
+  assert.equal(await upload(path, cookie), 204)
+  assert.deepEqual(await image(path, cookie), { status: 200, cache: 'no-store', data: JPEG })
+  const next = Buffer.concat([JPEG, Buffer.from([9])])
+  assert.equal(await upload(path, cookie, next), 204)
+  assert.deepEqual((await image(path, cookie)).data, next)
+})
+
+test('an upload that is not a small JPEG for a photo question of the signed-in kid is refused', async () => {
+  const id = await photoHomework(), path = `/a/${id}/photo/0`
+  const cookie = await login('dana.example.com')
+  assert.equal(await upload(path, cookie, Buffer.alloc(0)), 400)
+  assert.equal(await upload(path, cookie, Buffer.from([0x89, 0x50, 0x4e, 0x47])), 400)
+  assert.equal(await upload(path, cookie, JPEG, { 'content-type': 'image/png' }), 400)
+  assert.equal(await upload(path, cookie, Buffer.concat([JPEG, Buffer.alloc(3e6)])), 413)
+  assert.equal(await upload(`/a/${id}/photo/1`, cookie), 404)
+  assert.equal(await upload(`/a/${id}/photo/7`, cookie), 404)
+  assert.equal(await upload('/a/unknown/photo/0', cookie), 404)
+  assert.equal(await upload(path, ''), 303)
+  assert.equal(await upload(path, cookie, JPEG, { origin: 'https://noam.example.com' }), 403)
+  assert.equal((await image(path, cookie)).status, 404)
+})
+
+test("another kid can neither read nor replace a photo, before or after submit", async () => {
+  const id = await photoHomework(), path = `/a/${id}/photo/0`
+  const dana = await login('dana.example.com'), noam = await login('noam.example.com')
+  const check = async () => {
+    assert.equal((await image(path, noam, 'noam.example.com')).status, 404)
+    assert.equal(await upload(path, noam, Buffer.concat([JPEG, JPEG]), {}, 'noam.example.com'), 404)
+    assert.equal(await upload(path, dana, Buffer.concat([JPEG, JPEG]), {}, 'noam.example.com'), 303)
+    assert.deepEqual((await image(path, dana)).data, JPEG)
+  }
+  assert.equal(await upload(path, dana), 204)
+  await check()
+  await call(`/a/${id}`, { method: 'POST', host: 'dana.example.com', headers: { cookie: dana }, body: new URLSearchParams() })
+  await check()
+  assert.equal(await upload(path, dana), 409)
+})
