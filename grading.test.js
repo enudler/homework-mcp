@@ -237,3 +237,66 @@ test('ten 1 MB photos are saved one by one, submitted and graded, each group wit
   assert.deepEqual(await scores(id), Array(10).fill(1))
   assert.deepEqual(requests.map(r => r.images), [files.slice(0, 4), files.slice(4, 8), files.slice(8)].map(g => g.map(dataUrl)))
 })
+
+// A grader that cannot read the listed items.
+const unreadable = (...bad) => r => ({
+  ok: true,
+  json: async () => ({ choices: [{ message: { content: JSON.stringify(r.items.map(({ i }) => (bad.includes(i) ? { i, unreadable: true, feedback: 'made-up feedback' } : { i, score: 1, feedback: 'ok' }))) } }] }),
+})
+const page = async path => (await open(path)).text
+const home = async () => (await call('/', { headers: { cookie } })).text
+const homeRow = async id => (await home()).split(`href="/a/${id}"`)[1].split('</a>')[0]
+// A submitted homework of photo questions, optionally with text questions after them.
+async function sendPhotos(n, extra = []) {
+  const id = await create([...photos(n), ...extra])
+  for (const i of range(0, n)) await upload(id, i, jpeg(8, i))
+  await submit(id, Object.fromEntries(extra.map((q, k) => [`q${n + k}`, 'made-up answer'])))
+  await settle()
+  return id
+}
+
+test('an unreadable photo is not scored 0, not final, and not graded again on opening', async t => {
+  t.mock.method(console, 'error', () => {})
+  behave = unreadable(0)
+  const id = await sendPhotos(1, [text(1)])
+  const got = await tool('get_assignment', { id })
+  assert.deepEqual([got.score, got.waiting, got.scores, got.unreadable], [100, 1, [null, 1], [0]])
+  const stats = (await tool('get_stats', {})).kids[0]
+  assert.equal(stats.scores.find(a => a.waiting && a.score === 100).waiting, 1)
+  assert.match(await homeRow(id), /צריך לצלם שוב/)
+  assert.equal(reports().length, 1)
+  assert.match(reports()[0], /ציון: 100 \(לא סופי, צריך לצלם שוב: 1\)/)
+  assert.match(reports()[0], /📷 שאלה 1 · צריך לצלם שוב/)
+  assert.ok(!reports()[0].includes('⏳'))
+
+  requests = []
+  t.mock.timers.tick(121_000)
+  const html = await page(id)
+  assert.equal(requests.length, 0)
+  assert.match(html, /📷 צריך לצלם שוב/)
+  assert.match(html, /הציון לא סופי · צריך לצלם שוב/)
+  assert.ok(!html.includes('תשובה לדוגמה'))
+})
+
+test('opening the page sends only the answer that is really waiting', async t => {
+  t.mock.method(console, 'error', () => {})
+  const id = await create([...photos(4), text(4)])
+  for (const i of range(0, 4)) await upload(id, i, jpeg(8, i))
+  behave = r => (r.items[0].i === 4 ? failures['HTTP 500']() : unreadable(0)(r))
+  await submit(id, { q4: 'made-up answer' })
+  requests = []
+  behave = () => {}
+  t.mock.timers.tick(121_000)
+  await open(id)
+  assert.deepEqual(requests.map(indexes), [[4]])
+  assert.deepEqual(await scores(id), [null, 1, 1, 1, 1])
+})
+
+test('when every photo is unreadable the page does not say it is being checked', async () => {
+  behave = unreadable(0, 1)
+  const id = await sendPhotos(2)
+  assert.equal((await tool('get_assignment', { id })).score, null)
+  const html = await page(id)
+  assert.ok(!html.includes('התשובות בבדיקה'))
+  assert.match(html, /<strong>צריך לצלם שוב<\/strong>/)
+})

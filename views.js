@@ -1,3 +1,5 @@
+import { gradable } from './grade.js'
+
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 
 const day = ms => new Date(ms).toLocaleDateString('he-IL', { timeZone: 'Asia/Jerusalem', day: 'numeric', month: 'numeric' })
@@ -117,9 +119,9 @@ export function home(name, rows, hasCalendar, login) {
     <span class="chip">${esc(a.subject)}</span>
     <span class="meta">${a.questions.length} שאלות · ${a.submitted_at ? `הוגש ${day(a.submitted_at)}` : `נוסף ${day(a.created_at)}`}</span>
   </span>
-  ${a.submitted_at
-    ? (a.score === null ? '<span class="badge mid">בבדיקה</span>' : `<span class="badge ${tone(a.score)}">${a.score}</span>`)
-    : '<span class="go">להתחיל ←</span>'}
+  ${!a.submitted_at ? '<span class="go">להתחיל ←</span>'
+    : a.results?.some(r => r.unreadable) ? '<span class="badge mid">צריך לצלם שוב</span>'
+    : a.score === null ? '<span class="badge mid">בבדיקה</span>' : `<span class="badge ${tone(a.score)}">${a.score}</span>`}
 </a>`
   return page(`העבודות של ${name}`, `
 <div class="top">
@@ -265,9 +267,12 @@ const verdict = s => s === null ? ['mid', '⏳ ממתין לבדיקה'] : s ===
 export function result(a) {
   const question = (q, i) => {
     const r = a.results[i], ans = a.answers[i]
-    const [cls, label] = verdict(r.score)
+    const [cls, label] = r.unreadable ? ['mid', '📷 צריך לצלם שוב'] : verdict(r.score)
     let body
-    if (q.type === 'text' || q.type === 'photo') {
+    if (r.unreadable) {
+      body = `<img class="shot" alt="" src="/a/${a.id}/photo/${i}" onerror="this.hidden=true">
+${r.feedback ? `<p class="bidi">${esc(r.feedback)}</p>` : ''}`
+    } else if (q.type === 'text' || q.type === 'photo') {
       body = `${q.type === 'photo' && ans ? `<img class="shot" alt="" src="/a/${a.id}/photo/${i}" onerror="this.hidden=true">` : `<div class="mine bidi">${ans ? esc(ans) : '<span class="meta">לא נכתבה תשובה</span>'}</div>`}
 ${r.feedback ? `<p class="bidi">${esc(r.feedback)}</p>` : ''}
 ${r.score !== null && r.score < 1 ? `<p class="meta">תשובה לדוגמה:</p><p class="bidi">${esc(q.answer)}</p>` : ''}`
@@ -282,12 +287,14 @@ ${r.score !== null && r.score < 1 ? `<p class="meta">תשובה לדוגמה:</p
     }
     return `<div class="card q">${qtext(q, i, 'div')}<div class="verdict ${cls}">${label}</div>${body}</div>`
   }
-  const pending = a.results.filter(r => r.score === null).length
+  const waiting = a.results.filter(gradable).length
+  const unreadable = a.results.filter(r => r.unreadable).length
+  const retakeOnly = unreadable && !waiting
   return page(a.title, `${header(a)}
 <div class="score">
-  ${a.score === null ? '<span class="num mid">⏳</span>' : `<span class="num ${tone(a.score)}">${a.score}</span>`}
-  <div><strong>${a.score === null ? 'התשובות בבדיקה' : 'הציון שלך'}</strong><br>
-  <span class="meta">הוגש ${day(a.submitted_at)}${pending && a.score !== null ? ` · ${pending} שאלות עוד בבדיקה, הציון יתעדכן` : ''}</span></div>
+  ${a.score === null ? `<span class="num mid">${retakeOnly ? '📷' : '⏳'}</span>` : `<span class="num ${tone(a.score)}">${a.score}</span>`}
+  <div><strong>${a.score !== null ? 'הציון שלך' : retakeOnly ? 'צריך לצלם שוב' : 'התשובות בבדיקה'}</strong><br>
+  <span class="meta">הוגש ${day(a.submitted_at)}${waiting && a.score !== null ? ` · ${waiting} שאלות עוד בבדיקה, הציון יתעדכן` : ''}${unreadable ? ' · הציון לא סופי · צריך לצלם שוב' : ''}</span></div>
 </div>
 ${a.questions.map(question).join('')}
 <div class="actions noprint"><button type="button" class="ghost" onclick="print()">🖨 הדפסה</button></div>
@@ -298,24 +305,26 @@ ${a.questions.map(question).join('')}
 export function telegramText(name, a, url) {
   const num = n => +n.toFixed(2)
   const pick = (q, v) => [].concat(v ?? []).map(j => q.options[j]).join(', ') || '—'
-  let earned = 0, total = 0, pending = 0
+  let earned = 0, total = 0, pending = 0, unreadable = 0
   const blocks = a.questions.map((q, i) => {
-    const { score: s, feedback } = a.results[i]
-    if (s === null) pending++
+    const { score: s, feedback, unreadable: retake } = a.results[i]
+    if (retake) unreadable++
+    else if (s === null) pending++
     else { earned += s * q.points; total += q.points }
-    const mark = s === null ? '⏳' : s === 1 ? '✅' : s === 0 ? '❌' : '🟡'
-    const got = s === null ? 'עוד לא נבדק' : `${num(s * q.points)} מתוך ${q.points} נק'`
+    const mark = retake ? '📷' : s === null ? '⏳' : s === 1 ? '✅' : s === 0 ? '❌' : '🟡'
+    const got = retake ? 'צריך לצלם שוב' : s === null ? 'עוד לא נבדק' : `${num(s * q.points)} מתוך ${q.points} נק'`
     const lines = [`${mark} שאלה ${i + 1} · ${got}`, q.q.slice(0, 150)]
     lines.push(`✍️ התשובה שניתנה: ${String(q.options ? pick(q, a.answers[i]) : a.answers[i] || '—').slice(0, 300)}`)
     if (s !== 1) lines.push(`🎯 התשובה הנכונה: ${String(q.options ? pick(q, q.correct) : q.answer).slice(0, 300)}`)
     if (feedback) lines.push(`💬 ${feedback}`)
     return lines.join('\n')
   })
+  const open = [unreadable && `צריך לצלם שוב: ${unreadable}`, pending && `${pending} שאלות עוד לא נבדקו`].filter(Boolean).join(', ')
   const head = [
     `📝 ${name} · הוגש: ${a.title} (${a.subject})`,
-    `ציון: ${a.score ?? '—'}${pending ? ` (זמני, ${pending} שאלות עוד לא נבדקו)` : ''}`,
+    `ציון: ${a.score ?? '—'}${open ? ` (${unreadable ? 'לא סופי' : 'זמני'}, ${open})` : ''}`,
     total ? `חישוב: ${num(earned)} נקודות מתוך ${num(total)} = ${a.score}%` : '',
-    'בחירה מרובה: כל בחירה נכונה מוסיפה וכל בחירה שגויה מורידה. שאלה פתוחה או תמונה: הבודק נותן 0, חצי או מלא.',
+    'בחירה מרובה: כל בחירה נכונה מוסיפה וכל בחירה שגויה מורידה. שאלה פתוחה או תמונה: הבודק נותן 0, חצי או מלא. תמונה שאי אפשר לקרוא לא מקבלת ניקוד ומצלמים אותה שוב.',
     url,
   ].filter(Boolean).join('\n')
   const out = [head]

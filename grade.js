@@ -36,7 +36,10 @@ export function gradeChoice(q, answer) {
   return Math.max(0, (hits - wrong) / q.correct.length)
 }
 
-// Score is 0-100 over the questions graded so far; pending counts text answers still waiting for the grader.
+// Waiting for the grader. An unreadable photo has no score either, but waits for the child to retake it.
+export const gradable = r => r.score === null && !r.unreadable
+
+// Score is 0-100 over the questions graded so far; pending counts answers still without a score.
 export function summarize(questions, results) {
   let earned = 0, total = 0, pending = 0
   questions.forEach((q, i) => {
@@ -48,12 +51,17 @@ export function summarize(questions, results) {
   return { score: total ? Math.round((earned / total) * 100) : null, pending }
 }
 
-export function parseGrades(text, idxs) {
+export function parseGrades(text, idxs, photoIdxs = []) {
   const arr = JSON.parse(text.slice(text.indexOf('['), text.lastIndexOf(']') + 1))
   const out = new Map()
   for (const g of arr) {
-    if (!idxs.includes(g?.i) || typeof g.score !== 'number' || Number.isNaN(g.score)) continue
-    out.set(g.i, { score: Math.min(1, Math.max(0, g.score)), feedback: String(g.feedback ?? '').slice(0, 600) })
+    if (!idxs.includes(g?.i)) continue
+    const feedback = String(g.feedback ?? '').slice(0, 600)
+    if (g.unreadable === true && photoIdxs.includes(g.i)) {
+      out.set(g.i, { score: null, unreadable: true, feedback })
+    } else if (typeof g.score === 'number' && !Number.isNaN(g.score)) {
+      out.set(g.i, { score: Math.min(1, Math.max(0, g.score)), feedback })
+    }
   }
   return out
 }
