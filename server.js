@@ -134,40 +134,53 @@ const RETRY_GAP_MS = 2 * 60_000
 const GROUP_SIZE = 4
 const lastTry = new Map()
 
+// Answers being graded right now, as "id:i": the same answer is never sent twice at once.
+const inFlight = new Set()
+
 // Also called when a result page is opened with text answers still ungraded, so a grader outage heals itself.
-async function grade(a) {
+// Several calls for one assignment may overlap, so each one writes only the grades it received itself.
+async function grade(a, only) {
   lastTry.set(a.id, Date.now())
   const results = a.results ?? a.questions.map((q, i) =>
     !written(q) ? { score: gradeChoice(q, a.answers[i]) } : a.answers[i] ? { score: null } : { score: 0 })
-  const open = results.flatMap((r, i) => (r.score === null ? [i] : []))
-  const save = () => {
-    const summary = summarize(a.questions, results)
-    db.prepare('UPDATE assignments SET results = ?, score = ? WHERE id = ?').run(JSON.stringify(results), summary.score, a.id)
-    return summary
-  }
   // The result page needs results while the grader is still answering.
-  if (open.length && !a.results) db.prepare('UPDATE assignments SET results = ? WHERE id = ?').run(JSON.stringify(results), a.id)
+  if (!a.results) db.prepare('UPDATE assignments SET results = ? WHERE id = ? AND results IS NULL').run(JSON.stringify(results), a.id)
+  const key = i => `${a.id}:${i}`
+  const open = results.flatMap((r, i) => (r.score === null && (only?.includes(i) ?? true) && !inFlight.has(key(i)) ? [i] : []))
+  for (const i of open) inFlight.add(key(i))
+  // Re-read, merge and write with no await in between. Nothing to do for a deleted assignment.
+  const save = (grades = []) => {
+    const row = parse(db.prepare('SELECT * FROM assignments WHERE id = ?').get(a.id))
+    if (!row) return
+    for (const [i, g] of grades) row.results[i] = g
+    const { score, pending } = summarize(row.questions, row.results)
+    db.prepare('UPDATE assignments SET results = ?, score = ? WHERE id = ?').run(JSON.stringify(row.results), score, a.id)
+    return { row: { ...row, score }, pending }
+  }
   const groups = Array.from({ length: Math.ceil(open.length / GROUP_SIZE) }, (_, n) => open.slice(n * GROUP_SIZE, (n + 1) * GROUP_SIZE))
   const errors = []
   // In parallel: the whole round takes no longer than one request and ends before the next retry may start.
   await Promise.all(groups.map(async idxs => {
     try {
-      for (const [i, g] of await gradeText(a, idxs)) results[i] = g
-      save()
+      save(await gradeText(a, idxs))
     } catch (e) {
       console.error(`grading ${a.id} failed (${idxs.length} answers from question ${idxs[0] + 1}):`, e.message)
       errors.push(e.message)
+    } finally {
+      for (const i of idxs) inFlight.delete(key(i))
     }
   }))
   if (errors.length) {
     const message = errors.find(m => m.includes(' 402')) ?? errors[0]
     alertParent(`⚠️ בדיקת התשובות של ${KIDS[a.kid]} נכשלה${message.includes(' 402') ? ': נגמר הקרדיט ב-OpenRouter' : ''}.\nהתשובות נשמרו וייבדקו כשהדף ייפתח שוב.\n${message.slice(0, 150)}`)
   }
-  const { score, pending } = save()
+  const saved = save()
+  if (!saved) return
+  const { row, pending } = saved
   if (!pending) lastTry.delete(a.id)
-  const graded = { ...a, results, score }
-  notify(graded, pending)
-  return graded
+  // While another call is still grading this assignment, the report is left to it.
+  if (![...inFlight].some(k => k.startsWith(`${a.id}:`))) notify(row, pending)
+  return row
 }
 
 // notified: 0 = nothing sent, 1 = sent with open questions still ungraded, 2 = final score sent.
@@ -521,6 +534,8 @@ async function route(req, res) {
   if (!a.submitted_at) return html(res, view.assignment(a))
   const waiting = a.results?.some(r => r.score === null)
   if ((!a.results || waiting) && Date.now() - (lastTry.get(a.id) ?? 0) > RETRY_GAP_MS) a = await grade(a)
+  // Deleted while it was being graded.
+  if (!a) return send(res, 404, 'not found')
   return html(res, view.result(a))
 }
 
