@@ -236,7 +236,7 @@ const TOOLS = {
   },
   create_assignment: {
     annotations: { destructiveHint: false },
-    description: 'Create a homework assignment for one kid. It appears on their site immediately. They answer on screen or print it; choice questions are graded automatically, text and photo questions by an AI grader against your model answer, and the score is sent to the parent on Telegram.',
+    description: 'Create a homework assignment for one kid. It appears on their site immediately. They answer on screen or print it; choice questions are graded automatically, text and photo questions by an AI grader against your model answer, and the score is sent to the parent on Telegram. Write a short, age-appropriate explanation for every question.',
     inputSchema: {
       type: 'object',
       required: ['kid', 'title', 'subject', 'questions'],
@@ -259,6 +259,7 @@ const TOOLS = {
               correct: { description: 'single: 0-based index of the right option. multi: array of 0-based indexes.' },
               answer: { type: 'string', description: 'text/photo only: the model answer the AI grader compares against; say what a full-credit answer must include' },
               points: { type: 'number', description: 'Weight in the score, default 1' },
+              explanation: { type: 'string', maxLength: 600, description: 'Write one for every question: one or two short sentences, in the language of the question, in words that fit the child\'s age, saying why the right answer is right. Shown to the child only after sending.' },
             },
           },
         },

@@ -428,3 +428,23 @@ test('without createImageBitmap or toBlob the photo is shrunk another way, and w
   assert.equal(offline.slot.dataset.state, 'failed')
   assert.match(offline.slot.parts['.status'].textContent, /התמונה לא נשמרה/)
 })
+
+test('create_assignment asks for an explanation, and get_assignment returns it', async () => {
+  const { result } = await (await mcp({ method: 'tools/list' })).json()
+  const create = result.tools.find(t => t.name === 'create_assignment')
+  assert.match(create.description, /Write a short, age-appropriate explanation for every question\./)
+  const item = create.inputSchema.properties.questions.items
+  assert.deepEqual([item.properties.explanation.type, item.properties.explanation.maxLength], ['string', 600])
+  assert.match(item.properties.explanation.description, /^Write one for every question/)
+  assert.ok(!item.required.includes('explanation'))
+
+  const question = { type: 'single', q: 'q', options: ['a', 'b'], correct: 0 }
+  const { id } = await tool('create_assignment', { kid: 'noam', title: 't', subject: 's', questions: [{ ...question, explanation: ' because ' }] })
+  assert.equal((await tool('get_assignment', { id })).questions[0].explanation, 'because')
+
+  const count = async () => (await (await mcp({ method: 'tools/call', params: { name: 'list_assignments', arguments: { kid: 'noam' } } })).json()).result.content[1].text
+  const before = await count()
+  const bad = await (await mcp({ method: 'tools/call', params: { name: 'create_assignment', arguments: { kid: 'noam', title: 't', subject: 's', questions: [question, { ...question, explanation: 7 }] } } })).json()
+  assert.deepEqual([bad.result.isError, bad.result.content[0].text], [true, 'question 2: explanation must be text'])
+  assert.equal(await count(), before)
+})
