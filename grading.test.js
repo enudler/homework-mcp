@@ -437,7 +437,7 @@ test('an unreadable photo is not scored 0, not final, and not graded again on op
   behave = unreadable(0)
   const id = await sendPhotos(1, [text(1)])
   const got = await tool('get_assignment', { id })
-  assert.deepEqual([got.score, got.waiting, got.scores, got.unreadable], [100, 1, [null, 1], [0]])
+  assert.deepEqual([got.score, got.waiting, got.scores, got.unreadable], [100, 1, [null, 1], [1]])
   const stats = (await tool('get_stats', {})).kids[0]
   assert.equal(stats.scores.find(a => a.waiting && a.score === 100).waiting, 1)
   assert.match(await homeRow(id), /צריך לצלם שוב/)
@@ -509,7 +509,7 @@ test('a retake can be unreadable again, and a graded photo cannot be replaced', 
   behave = unreadable(0)
   const id = await sendPhotos(1)
   assert.equal((await retake(id)).status, 204)
-  assert.deepEqual((await tool('get_assignment', { id })).unreadable, [0])
+  assert.deepEqual((await tool('get_assignment', { id })).unreadable, [1])
   behave = () => {}
   assert.equal((await retake(id, 0, 101)).status, 204)
   assert.deepEqual(await scores(id), [1])
@@ -687,3 +687,32 @@ for (const [name, reply] of Object.entries({ 'a score': gradedAs(0, 'made-up lat
     assert.match(reports()[0], /ציון: 100\n/)
   })
 }
+
+test('get_assignment numbers unreadable questions from 1, as correct_grade does', async () => {
+  behave = unreadable(1)
+  const id = await sendPhotos(2)
+  const got = await get(id)
+  assert.deepEqual(got.unreadable, [2])
+  await correct(id, got.unreadable[0], 0.5)
+  const after = await get(id)
+  assert.deepEqual([after.scores, after.unreadable, after.corrections.map(c => c.question)], [[1, 0.5], [], [2]])
+})
+
+test("correcting an unreadable photo drops the grader's request for a clearer one", async () => {
+  behave = unreadable(0, 1)
+  const id = await sendPhotos(2)
+  sent = []
+  requests = []
+  const release = holdAll()
+  const done = retake(id, 1, 101)
+  await untilRequests(1)
+  await correct(id, 1, 1)
+  assert.deepEqual((await get(id)).untrusted_child_text.feedback, [null, null])
+  release[0](gradedAs(1, 'made-up late feedback')(requests[0]))
+  await done
+  await settle()
+  assert.deepEqual((await get(id)).untrusted_child_text.feedback, [null, 'made-up late feedback'])
+  // The round in flight reports the corrected question without that request.
+  assert.equal(reports().length, 1)
+  assert.ok(!reports()[0].includes('made-up feedback'))
+})
