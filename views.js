@@ -484,13 +484,25 @@ ${a.questions.map(question).join('')}
 <script>
 const f = document.getElementById('f'), key = 'draft:${a.id}', total = ${a.questions.length}
 const names = () => new Set([...new FormData(f)].filter(([, v]) => v.trim()).map(([k]) => k))
+// Set only on a reopened page: marks a draft with the sent version it was saved over.
+const mark = ${scriptJson(a.answers ? [['_sent', JSON.stringify(a.answers)]] : [])}
 try {
-  for (const [k, v] of JSON.parse(localStorage.getItem(key) || '[]')) {
+  const draft = JSON.parse(localStorage.getItem(key) || '[]')
+  // Saved on this reopened page: put it back exactly, unchecked options and erased text included.
+  const exact = draft.some(([k, v]) => mark.length && k === mark[0][0] && v === mark[0][1])
+  if (exact) {
+    for (let i = 0; i < total; i++) {
+      for (const el of f.querySelectorAll('[name="q' + i + '"]')) {
+        if (el.type === 'radio' || el.type === 'checkbox') el.checked = draft.some(([k, v]) => k === el.name && v === el.value)
+      }
+    }
+  }
+  for (const [k, v] of draft) {
     const fields = [...f.querySelectorAll('[name="' + k + '"]')]
-    // A choice that was sent before stays: adding the draft's checks would mix the two.
+    // Otherwise a choice that was sent before stays: adding the draft's checks would mix the two.
     const sentChoice = fields.some(el => el.defaultChecked)
     for (const el of fields) {
-      if (el.type === 'radio' || el.type === 'checkbox') { if (!sentChoice && el.value === v) el.checked = true } else if (v) {
+      if (el.type === 'radio' || el.type === 'checkbox') { if (!exact && !sentChoice && el.value === v) el.checked = true } else if (v || exact) {
         el.value = v
         // Another text was sent before: show it too, so neither is lost without a word.
         const box = document.getElementById('before' + k.slice(1))
@@ -507,7 +519,7 @@ try {
     }
   }
 } catch (e) {}
-const save = () => localStorage.setItem(key, JSON.stringify([...new FormData(f)]))
+const save = () => localStorage.setItem(key, JSON.stringify([...new FormData(f), ...mark]))
 f.addEventListener('input', save)
 ${PHOTO_SCRIPT}
 f.addEventListener('submit', e => {

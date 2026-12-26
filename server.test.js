@@ -605,7 +605,8 @@ function runForm(html, { draft = [], confirmed = true } = {}) {
     return !blocked
   }
   const values = name => fields.filter(f => f.name === name && (f.type === 'textarea' || f.checked)).map(f => f.value)
-  return { fields, boxes, seen, submit, values }
+  const input = () => form.on.input()
+  return { fields, boxes, seen, submit, values, input }
 }
 
 test('sending with blanks asks once with their number, saves the draft first, and cancel sends nothing', async () => {
@@ -656,7 +657,7 @@ test('on a reopened page a different draft wins the field, with the sent text on
   const page = runForm(html, { draft })
   page.boxes.before0.button.on.click()
   assert.deepEqual([page.values('q0'), page.boxes.before0.hidden], [['sent text'], true])
-  assert.deepEqual(page.seen.stored, [['q0', 'sent text'], ['q1', '0']])
+  assert.deepEqual(page.seen.stored, [['q0', 'sent text'], ['q1', '0'], ['_sent', '["sent text",[0]]']])
 
   for (const same of [[], [['q0', '']], [['q0', 'sent text\r\n']]]) {
     const kept = runForm(html, { draft: same })
@@ -819,3 +820,43 @@ test('create_assignment asks for an explanation, and get_assignment returns it',
   assert.deepEqual([bad.result.isError, bad.result.content[0].text], [true, 'question 2: explanation must be text'])
   assert.equal(await count(), before)
 })
+
+test('a draft made on a reopened page is restored exactly after a reload', () => stubbed(async () => {
+  const marker = 'MARKER-EXPLAIN'
+  const questions = [
+    { type: 'single', q: 'q', options: ['a', 'b'], correct: 0 },
+    { type: 'multi', q: 'q', options: ['a', 'b', 'c'], correct: [0] },
+    { type: 'text', q: 'q', answer: 'a' },
+  ].map(q => ({ ...q, explanation: marker }))
+  const id = await homework(questions)
+  const cookie = await login(HOST)
+  await send(id, cookie, [['q0', '1'], ['q1', '1'], ['q1', '2'], ['q2', 'old text']])
+  assert.ok((await view(id, cookie)).includes(marker))
+  await tool('reopen_assignment', { id })
+  const html = await view(id, cookie)
+  // Nothing of the earlier send's practice or explanations.
+  assert.ok(!html.includes(marker) && !html.includes('class="practice"'))
+
+  const answers = page => ['q0', 'q1', 'q2'].map(page.values)
+  const edit = (page, changes) => {
+    for (const f of page.fields) {
+      if (f.type === 'textarea') f.value = changes[f.name]
+      else f.checked = changes[f.name].includes(f.value)
+    }
+    page.input()
+  }
+  for (const changes of [{ q0: ['0'], q1: ['0'], q2: '' }, { q0: [], q1: [], q2: 'new text' }]) {
+    const page = runForm(html)
+    edit(page, changes)
+    const reloaded = runForm(html, { draft: page.seen.stored })
+    assert.deepEqual(answers(reloaded), [changes.q0, changes.q1, [changes.q2]])
+    // The sent text is still one tap away.
+    assert.equal(reloaded.boxes.before2.hidden, false)
+  }
+
+  // Unmarked, or saved over an older sent version: a sent choice stays, and empty text does not clear.
+  const older = [['q0', '0'], ['q1', '0'], ['q2', '']]
+  for (const draft of [older, [...older, ['_sent', '[0,[0],"earlier"]']]]) {
+    assert.deepEqual(answers(runForm(html, { draft })), [['1'], ['1', '2'], ['old text']])
+  }
+}))
