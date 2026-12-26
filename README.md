@@ -60,7 +60,7 @@ Keep `/mcp` private. The app answers 404 for `/mcp` on every kid host name, so t
 
 The app retries by itself; nobody has to open a page. Once a minute, and at start, it looks for waiting answers and undelivered reports.
 
-**Grading.** Answers still waiting for a grade are sent again 2, 10, 30, 90, 240 and 480 minutes after the previous try. Opening the result page can start a due round too. There are at most 6 such rounds per homework in 24 hours, counted across restarts; after that they start again in the next 24 hours. Submitting and retaking a photo are graded at once and do not count. Unreadable photos are not sent again: they wait for a retake. A score with answers still waiting is marked "not final" on the kid's pages.
+**Grading.** Written answers go to the grader at most 8 per request, one request after the other, and each reply is saved when it arrives. Answers still waiting for a grade are sent again 2, 10, 30, 90, 240 and 480 minutes after the previous try. Opening the result page can start a due round too. There are at most 6 such rounds per homework in 24 hours, counted across restarts; after that they start again in the next 24 hours. Submitting and retaking a photo are graded at once and do not count. Reopening a homework starts the count over and drops a report not delivered yet; the next send gets its own. Unreadable photos are not sent again: they wait for a retake. A score with answers still waiting is marked "not final" on the kid's pages.
 
 **Telegram reports.** A report that certainly did not arrive (Telegram answered with an error, or could not be reached) is tried 5 times, after 1, 5, 30 and 120 minutes, and then given up. When it is not known whether it arrived (no answer within 15 seconds, a dropped connection, or the app stopped during the send), it is **not** sent again, so that no report arrives twice; the log says so. A later final report is still sent. Alerts about failed grading are not retried.
 
@@ -127,7 +127,7 @@ The kid's answers and the feedback on them come back under `untrusted_child_text
 - counts of wrong codes and their times, per kid and known device (the `login_fails` table), with no code in them. A row is kept until `reset_code`, a correct code from that known device, or the next wrong code after a quiet day replaces it;
 - each kid's school user code and password, in plain text, because the page has to show them;
 - grading cost per call (tokens, USD);
-- when answers were last sent to the grader again, and reports waiting to be delivered to Telegram (their text is the same as the message).
+- when answers were last sent to the grader again, and Telegram reports (the `reports` table; their text is the same as the message). The row of a delivered report is deleted at once. The row of a report that was given up, or whose outcome is not known, is kept with its text until the homework is reopened or deleted, or, for a partial report, until the final report of the same send replaces it.
 
 Deleted rows are overwritten in the file (`secure_delete`), not just unlinked.
 
