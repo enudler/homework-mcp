@@ -600,15 +600,16 @@ async function route(req, res) {
     // counts. No await from here to the write. The code may have been set or reset while the body arrived.
     const current = codeHash(kid)
     const device = deviceId(cookies(req).d, kid, current)
-    if (failures(kid, device).until > Date.now()) return html(res, view.login(name, !current, 'יותר מדי ניסיונות. אפשר לנסות שוב בעוד כמה דקות.'), 429)
+    const waiting = failures(kid, device).until - Date.now()
+    if (waiting > 0) return html(res, view.login(name, !current, view.waitMessage(waiting)), 429)
     if (!current) {
       if (code.length < 4 || code.length > 64) return html(res, view.login(name, true, 'הקוד צריך להיות באורך 4 תווים לפחות'), 400)
       db.prepare('INSERT OR IGNORE INTO codes (kid, hash) VALUES (?, ?)').run(kid, hashCode(code))
     }
     const stored = codeHash(kid)
     if (!safeEq(hashCode(code, stored.split(':')[0]), stored)) {
-      recordFail(kid, device)
-      return html(res, view.login(name, false, 'הקוד לא נכון, אפשר לנסות שוב'), 401)
+      const wait = recordFail(kid, device)
+      return html(res, view.login(name, false, wait ? view.waitMessage(wait) : 'הקוד לא נכון, אפשר לנסות שוב'), 401)
     }
     // Only a known device clears its count. The strangers' count stays: otherwise the child signing in
     // from a new device would hand whoever is guessing fresh quick tries.

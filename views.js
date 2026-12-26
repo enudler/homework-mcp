@@ -294,6 +294,16 @@ export const login = (name, isNew, error) => page(`העבודות של ${name}`,
   </form>
 </div>`)
 
+// How long a locked sign-in still has to wait, said kindly.
+export function waitMessage(ms) {
+  const total = Math.ceil(ms / 60_000), h = Math.floor(total / 60), m = total % 60
+  const hours = h && (h === 1 ? 'שעה' : h === 2 ? 'שעתיים' : `${h} שעות`)
+  const minutes = m && (m === 1 ? 'דקה' : m === 2 ? 'שתי דקות' : `${m} דקות`)
+  // "and" is written onto a word, and with a hyphen before a digit.
+  const time = hours && minutes ? `${hours} ו${/^\d/.test(minutes) ? '-' : ''}${minutes}` : hours || minutes
+  return `עשינו כמה ניסיונות, ועכשיו זמן להפסקה קטנה 🙂 אפשר לנסות שוב בעוד ${time}. אם הקוד נשכח, אפשר לבקש עזרה מההורים.`
+}
+
 const SCHOOL_SITES = [['גלים', 'https://pro.galim.org.il/?lang=he'], ['אופק', 'https://myofek.cet.ac.il/he']]
 
 const school = login => `

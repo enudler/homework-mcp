@@ -10,7 +10,7 @@ import { scryptSync, createHmac } from 'node:crypto'
 const dir = mkdtempSync(join(tmpdir(), 'homework-login-'))
 const DB_PATH = join(dir, 'test.db')
 // A different kid per test, so that no count carries over.
-const KIDS = ['old', 'schedule', 'day', 'quiet', 'restart', 'reset', 'known', 'upgrade', 'forged', 'other', 'success', 'elsewhere', 'once', 'both', 'down']
+const KIDS = ['old', 'schedule', 'day', 'quiet', 'restart', 'reset', 'known', 'upgrade', 'forged', 'other', 'success', 'elsewhere', 'once', 'both', 'down', 'told']
 const SECRET = 's'.repeat(32)
 Object.assign(process.env, { SECRET, MCP_TOKEN: 't'.repeat(32), KIDS: KIDS.map(k => `${k}:${k}`).join(','), BASE_DOMAIN: 'example.com', DB_PATH })
 for (const k of ['OPENROUTER_API_KEY', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID', 'CALENDAR_URL']) delete process.env[k]
@@ -34,6 +34,7 @@ before.prepare('INSERT INTO assignments (id, kid, title, subject, questions, cre
 before.close()
 
 const { handler } = await import('./server.js')
+const { waitMessage } = await import('./views.js')
 
 const servers = []
 const listen = h => {
@@ -299,4 +300,25 @@ test('a failing Telegram does not change the login answer, and without settings 
   delete process.env.TELEGRAM_CHAT_ID
   await fail('down', 5)
   assert.equal(sent.length, 2)
+})
+
+test('the wait is told in Hebrew hours and minutes', () => {
+  const text = time => `עשינו כמה ניסיונות, ועכשיו זמן להפסקה קטנה 🙂 אפשר לנסות שוב בעוד ${time}. אם הקוד נשכח, אפשר לבקש עזרה מההורים.`
+  for (const [ms, time] of [
+    [1, 'דקה'], [2 * MIN, 'שתי דקות'], [40 * MIN, '40 דקות'], [HOUR, 'שעה'], [61 * MIN, 'שעה ודקה'], [62 * MIN, 'שעה ושתי דקות'],
+    [160 * MIN, 'שעתיים ו-40 דקות'], [240 * MIN, '4 שעות'],
+  ]) assert.equal(waitMessage(ms), text(time))
+})
+
+test('the page that starts a lock, and every locked page, says how long to wait', async t => {
+  const time = clock(t)
+  await signIn('told')
+  for (let i = 0; i < 4; i++) assert.ok((await login('told', 'wrong-code')).text.includes('הקוד לא נכון'))
+  const fifth = await login('told', 'wrong-code')
+  assert.equal(fifth.status, 401)
+  assert.ok(fifth.text.includes(waitMessage(5 * MIN)))
+  time.now += 3 * MIN
+  const locked = await login('told', 'right-code')
+  assert.equal(locked.status, 429)
+  assert.ok(locked.text.includes(waitMessage(2 * MIN)))
 })
