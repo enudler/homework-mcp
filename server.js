@@ -82,8 +82,17 @@ const safeEq = (a, b) => {
 }
 const hashCode = (code, salt = randomBytes(16).toString('hex')) => `${salt}:${scryptSync(code, salt, 32).toString('hex')}`
 const codeHash = kid => db.prepare('SELECT hash FROM codes WHERE kid = ?').get(kid)?.hash
-// The code hash is part of the signed value, so resetting a code logs every device out.
-const sessionFor = (kid, hash) => createHmac('sha256', env.SECRET).update(`${kid}:${hash}`).digest('base64url')
+const sign = value => createHmac('sha256', env.SECRET).update(value).digest('base64url')
+// The code hash is part of each signed value, so resetting a code logs every device out and forgets it.
+const sessionFor = (kid, hash) => sign(`${kid}:${hash}`)
+// A device that signed in before carries a signed mark, and its wrong codes are counted apart from
+// everyone else's, so a stranger cannot lock it out. The mark alone opens nothing.
+const markFor = (kid, hash, id) => `${id}.${sign(`device:${kid}:${hash}:${id}`)}`
+// The id of a valid mark, or '' for a missing, forged or outdated one.
+function deviceId(mark, kid, hash) {
+  const id = mark?.split('.')[0]
+  return hash && id && safeEq(mark, markFor(kid, hash, id)) ? id : ''
+}
 
 // Wrong codes are counted in the database, so a restart keeps the wait. Every fifth one locks, for twice
 // as long as the time before, and a day without a checked wrong code starts over.
@@ -503,10 +512,15 @@ const html = (res, body, status = 200) => send(res, status, body, {
 })
 const redirect = (res, to, headers = {}) => send(res, 303, '', { Location: to, ...headers })
 
-function cookie(req, value, maxAge) {
+const YEAR_S = 365 * 86_400
+const cookies = req => Object.fromEntries((req.headers.cookie ?? '').split(';').map(c => c.trim().split('=')))
+function cookie(req, name, value, maxAge) {
   const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''
-  return { 'Set-Cookie': `s=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}` }
+  return `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`
 }
+// Keeps the id of a valid mark, so the device keeps its own count.
+const markCookie = (req, kid, hash) =>
+  cookie(req, 'd', markFor(kid, hash, deviceId(cookies(req).d, kid, hash) || randomBytes(12).toString('base64url')), YEAR_S)
 
 function readAnswers(questions, form) {
   return questions.map((q, i) => {
@@ -579,10 +593,12 @@ async function route(req, res) {
 
   if (path === '/login' && post) {
     const code = (new URLSearchParams(await readBody(req, 4e3)).get('code') ?? '').trim()
-    // After the body, not before: otherwise a burst of slow posts all pass this check before the first failure counts.
-    const device = ''
-    if (failures(kid, device).until > Date.now()) return html(res, view.login(name, !hash, 'יותר מדי ניסיונות. אפשר לנסות שוב בעוד כמה דקות.'), 429)
-    if (!hash) {
+    // After the body, not before: otherwise a burst of slow posts all pass this check before the first failure
+    // counts. No await from here to the write. The code may have been set or reset while the body arrived.
+    const current = codeHash(kid)
+    const device = deviceId(cookies(req).d, kid, current)
+    if (failures(kid, device).until > Date.now()) return html(res, view.login(name, !current, 'יותר מדי ניסיונות. אפשר לנסות שוב בעוד כמה דקות.'), 429)
+    if (!current) {
       if (code.length < 4 || code.length > 64) return html(res, view.login(name, true, 'הקוד צריך להיות באורך 4 תווים לפחות'), 400)
       db.prepare('INSERT OR IGNORE INTO codes (kid, hash) VALUES (?, ?)').run(kid, hashCode(code))
     }
@@ -591,15 +607,22 @@ async function route(req, res) {
       recordFail(kid, device)
       return html(res, view.login(name, false, 'הקוד לא נכון, אפשר לנסות שוב'), 401)
     }
-    return redirect(res, '/', cookie(req, sessionFor(kid, stored), 31536000))
+    // Only a known device clears its count. The strangers' count stays: otherwise the child signing in
+    // from a new device would hand whoever is guessing fresh quick tries.
+    if (device) db.prepare('DELETE FROM login_fails WHERE kid = ? AND device = ?').run(kid, device)
+    // The session goes first.
+    return redirect(res, '/', { 'Set-Cookie': [cookie(req, 's', sessionFor(kid, stored), YEAR_S), markCookie(req, kid, stored)] })
   }
 
-  const session = Object.fromEntries((req.headers.cookie ?? '').split(';').map(c => c.trim().split('='))).s
+  const { s: session, d: mark } = cookies(req)
   if (!hash || !session || !safeEq(session, sessionFor(kid, hash))) {
     return path === '/' ? html(res, view.login(name, !hash)) : redirect(res, '/')
   }
 
-  if (path === '/logout' && post) return redirect(res, '/', cookie(req, '', 0))
+  // Logging out keeps the device known.
+  if (path === '/logout' && post) return redirect(res, '/', { 'Set-Cookie': [cookie(req, 's', '', 0), markCookie(req, kid, hash)] })
+  // Devices signed in before marks existed get one here.
+  if (path === '/' && !deviceId(mark, kid, hash)) res.setHeader('Set-Cookie', markCookie(req, kid, hash))
   if (path === '/') return html(res, view.home(name, listAssignments(kid), !!env.CALENDAR_URL, schoolLogin(kid)))
   if (path === '/week' && env.CALENDAR_URL) {
     const r = await fetch(`${env.CALENDAR_URL}/week.json?who=${kid}`, { signal: AbortSignal.timeout(20_000) })

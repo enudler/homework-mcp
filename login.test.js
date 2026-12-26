@@ -10,7 +10,7 @@ import { scryptSync, createHmac } from 'node:crypto'
 const dir = mkdtempSync(join(tmpdir(), 'homework-login-'))
 const DB_PATH = join(dir, 'test.db')
 // A different kid per test, so that no count carries over.
-const KIDS = ['old', 'schedule', 'day', 'quiet', 'restart', 'reset']
+const KIDS = ['old', 'schedule', 'day', 'quiet', 'restart', 'reset', 'known', 'upgrade', 'forged', 'other', 'success', 'elsewhere']
 const SECRET = 's'.repeat(32)
 Object.assign(process.env, { SECRET, MCP_TOKEN: 't'.repeat(32), KIDS: KIDS.map(k => `${k}:${k}`).join(','), BASE_DOMAIN: 'example.com', DB_PATH })
 for (const k of ['OPENROUTER_API_KEY', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID', 'CALENDAR_URL']) delete process.env[k]
@@ -66,6 +66,21 @@ const tool = async (name, args) => {
   })
   return JSON.parse((await res.json()).result.content[0].text)
 }
+
+// The cookies a browser would send back: the session and the device mark.
+const signIn = async (kid, code = 'right-code', opts) => {
+  const res = await login(kid, code, opts)
+  assert.equal(res.status, 303)
+  const [s, d] = res.set.map(c => c.split(';')[0])
+  return { s, d }
+}
+const count = (kid, device) => {
+  const db = new DatabaseSync(DB_PATH)
+  const row = db.prepare('SELECT n FROM login_fails WHERE kid = ? AND device = ?').get(kid, device)
+  db.close()
+  return row?.n ?? 0
+}
+const idOf = d => d.slice(2).split('.')[0]
 
 const MIN = 60_000, HOUR = 60 * MIN
 const clock = t => {
@@ -148,4 +163,78 @@ test('reset_code lets a new code be set at once', async t => {
   assert.equal(await status('reset', 'right-code'), 429)
   await tool('reset_code', { kid: 'reset' })
   assert.equal(await status('reset', 'other-code'), 303)
+})
+
+test('a device that signed in before is not locked out by strangers, and does not lock them', async t => {
+  clock(t)
+  const { s, d } = await signIn('known')
+  assert.match(s, /^s=./)
+  assert.match(d, /^d=[\w-]{16}\.[\w-]{43}$/)
+  await call('known', '/logout', { method: 'POST', cookie: `${s}; ${d}` })
+  await fail('known', 5)
+  assert.equal(await status('known', 'right-code'), 429)
+  // Signing in again keeps the same mark.
+  assert.equal((await signIn('known', 'right-code', { cookie: d })).d, d)
+  const other = (await signIn('elsewhere')).d
+  assert.equal(await status('known', 'right-code', { cookie: other }), 429)
+
+  await fail('known', 5, { cookie: d })
+  assert.equal(await status('known', 'right-code', { cookie: d }), 429)
+  assert.equal(count('known', ''), 5)
+})
+
+test('a marked device that locks itself leaves strangers alone', async t => {
+  clock(t)
+  const { d } = await signIn('other')
+  await fail('other', 5, { cookie: d })
+  assert.equal(await status('other', 'right-code', { cookie: d }), 429)
+  assert.equal(await status('other', 'right-code'), 303)
+})
+
+test('the home page and logout give a signed-in device its mark', async () => {
+  const { s, d } = await signIn('upgrade')
+  const home = cookie => call('upgrade', '/', { cookie })
+  const [mark, ...rest] = (await home(s)).set
+  assert.match(mark, /^d=[\w-]+\.[\w-]+; Path=\/; HttpOnly; SameSite=Lax; Max-Age=31536000$/)
+  assert.deepEqual(rest, [])
+  assert.deepEqual((await home(`${s}; ${d}`)).set, [])
+  assert.equal((await home(`${s}; d=made.up`)).set.length, 1)
+  const out = (await call('upgrade', '/logout', { method: 'POST', cookie: s })).set
+  assert.match(out[0], /^s=; .*Max-Age=0$/)
+  assert.match(out[1], /^d=[\w-]+\./)
+  assert.equal((await call('upgrade', '/logout', { method: 'POST', cookie: `${s}; ${d}` })).set[1].split(';')[0], d)
+  // Without a session there is nothing to mark.
+  assert.deepEqual((await home('')).set, [])
+})
+
+test('an edited, foreign or outdated mark counts as a stranger, and a mark alone opens nothing', async t => {
+  clock(t)
+  const { s, d } = await signIn('forged')
+  const foreign = (await signIn('upgrade')).d
+  assert.ok((await call('forged', '/', { cookie: d })).text.includes('name="code"'))
+  await fail('forged', 5)
+  const [id, mac] = d.slice(2).split('.')
+  const flip = v => (v[0] === 'A' ? 'B' : 'A') + v.slice(1)
+  for (const bad of [`d=${flip(id)}.${mac}`, `d=${id}.${flip(mac)}`, 'd=', `d=${id}`, `d=${id}.`, foreign, `d=${mac}`]) {
+    assert.equal(await status('forged', 'right-code', { cookie: bad }), 429, bad)
+  }
+  assert.equal(await status('forged', 'right-code', { cookie: d }), 303)
+  // After a reset and a new code, the old mark is a stranger's.
+  await tool('reset_code', { kid: 'forged' })
+  await signIn('forged', 'newer-code')
+  await fail('forged', 5)
+  assert.equal(await status('forged', 'newer-code', { cookie: `${s}; ${d}` }), 429)
+})
+
+test("success clears a marked device's count, not the strangers'", async t => {
+  clock(t)
+  const { d } = await signIn('success')
+  await fail('success', 3)
+  await fail('success', 4, { cookie: d })
+  assert.equal(count('success', idOf(d)), 4)
+  await signIn('success', 'right-code', { cookie: d })
+  assert.equal(count('success', idOf(d)), 0)
+  assert.equal(count('success', ''), 3)
+  await signIn('success')
+  assert.equal(count('success', ''), 3)
 })
