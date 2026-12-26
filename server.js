@@ -4,7 +4,7 @@ import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { randomBytes, scryptSync, createHmac, timingSafeEqual } from 'node:crypto'
-import { validateQuestions, gradeChoice, summarize, parseGrades, written, gradable } from './grade.js'
+import { validateQuestions, gradeChoice, summarize, parseGrades, graderInput, written, gradable } from './grade.js'
 import * as view from './views.js'
 
 const env = process.env
@@ -102,7 +102,6 @@ Reply with only a JSON array: [{"i": number, "score": 0 | 0.5 | 1, "feedback": s
 
 async function gradeText(a, idxs) {
   if (!env.OPENROUTER_API_KEY) throw new Error('OPENROUTER_API_KEY is not set')
-  const items = idxs.map(i => ({ i, question: a.questions[i].q, model_answer: a.questions[i].answer, student_answer: a.answers[i] }))
   const photoIdxs = idxs.filter(i => a.questions[i].type === 'photo')
   const images = photoIdxs.flatMap(i => [
     { type: 'text', text: `Photo for item ${i}:` },
@@ -119,7 +118,7 @@ async function gradeText(a, idxs) {
       max_tokens: 2000,
       messages: [
         { role: 'system', content: GRADER },
-        { role: 'user', content: [{ type: 'text', text: JSON.stringify({ subject: a.subject, passage: a.passage ?? undefined, items }) }, ...images] },
+        { role: 'user', content: [{ type: 'text', text: JSON.stringify(graderInput(a, idxs)) }, ...images] },
       ],
     }),
   })

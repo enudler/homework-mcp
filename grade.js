@@ -58,6 +58,46 @@ export function summarize(questions, results) {
   return { score: total ? Math.round((earned / total) * 100) : null, pending }
 }
 
+const INTRO_MAX = 2000
+// Bounds on context_only, so that a request stays about the same size however long the homework is.
+const CONTEXT_TEXT_MAX = 300
+const CONTEXT_MAX = 30
+// Opening questions are the ones usually referred back to.
+const CONTEXT_OPENING = 5
+
+const cut = (s, max) => s.length > max ? `${s.slice(0, max).toWellFormed()}…` : s
+
+// The child's answer as they saw it: option texts rather than indexes.
+function shownAnswer(q, answer) {
+  if (q.type === 'text') return answer ?? ''
+  if (q.type === 'photo') return answer ? '(photo, not included)' : ''
+  return [answer ?? []].flat().map(j => q.options[j]).join(', ')
+}
+
+// The grader's JSON input for the questions at idxs. The other questions go along only so that an
+// item which refers to one can be understood: no model answer, correct option or score.
+export function graderInput(a, idxs) {
+  const items = idxs.map(i => ({ i, number: i + 1, question: a.questions[i].q, model_answer: a.questions[i].answer, student_answer: a.answers[i] }))
+  let others = a.questions.flatMap((_, i) => (idxs.includes(i) ? [] : [i]))
+  if (others.length > CONTEXT_MAX) {
+    const distance = i => Math.min(...idxs.map(j => Math.abs(i - j)))
+    const nearest = others.slice(CONTEXT_OPENING).sort((x, y) => distance(x) - distance(y) || x - y)
+    others = [...others.slice(0, CONTEXT_OPENING), ...nearest.slice(0, CONTEXT_MAX - CONTEXT_OPENING)].sort((x, y) => x - y)
+  }
+  const context = others.map(i => ({
+    number: i + 1,
+    question: cut(a.questions[i].q, CONTEXT_TEXT_MAX),
+    student_answer: cut(shownAnswer(a.questions[i], a.answers[i]), CONTEXT_TEXT_MAX),
+  }))
+  return {
+    subject: a.subject,
+    intro: a.intro ? a.intro.slice(0, INTRO_MAX).toWellFormed() : undefined,
+    passage: a.passage || undefined,
+    items,
+    context_only: context.length ? context : undefined,
+  }
+}
+
 export function parseGrades(text, idxs, photoIdxs = []) {
   const arr = JSON.parse(text.slice(text.indexOf('['), text.lastIndexOf(']') + 1))
   const out = new Map()
