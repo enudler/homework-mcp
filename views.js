@@ -1,49 +1,172 @@
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 
-// Arithmetic runs. In a right-to-left paragraph the browser reorders "12 - 5" to "5 - 12".
-const SP = '[ \\t\\u00a0]*'
-const NUM = '\\d+(?:[.,]\\d+)*[%₪°]?'
-// Not after a letter, a niqqud mark or a digit: the hyphen in "ב-5" and "בְּ-5" is not a minus.
-const ALONE = '(?<![\\p{L}\\p{M}\\p{N}])'
-const BLANK = `${ALONE}(?:\\?|_+|□)`
-const SIGN = `(?:${ALONE}[-+−])?`
-const TERM = `${SIGN}(?:\\(${SP})*${SIGN}(?:${NUM}|${BLANK})(?:${SP}\\))*`
-const SYM = '(?:&lt;|&gt;|[-+−–×÷*·/=≠≤≥<>^])'
-// ":" divides only when spaced alike on both sides, so "שאלה 3: 5 + 2" keeps its label outside.
-const OP = `(?:${SP}${SYM}+${SP}|[ \\t\\u00a0]+[:xX][ \\t\\u00a0]+|:)`
-// Other entities are matched whole, so the 39 in "&#39;" is never read as a number.
-const RUN = new RegExp(`&(?:amp|quot|#39);|${TERM}(?:${OP}${TERM})*(?:${SP}=)?`, 'gu')
-// A lone number, or an unspaced date, time, fraction or range, stays as it is.
-const PLAIN = /^(?:\?|_+|□|\d+(?:[.,]\d+)*[%₪°]?(?:[-–/.:]\d+(?:[.,]\d+)*[%₪°]?)*)$/
-const OPERATOR = /[-+−–×÷*·/:=≠≤≥<>^xX]|&[lg]t;/
+// In a right-to-left paragraph the browser reorders "12 - 5" to "5 - 12", so arithmetic is isolated
+// left to right. A part of an expression is never isolated (that moves it to the wrong side of the
+// rest): when in doubt the text is left as it is. One pass over the text, no backtracking.
+const TOKEN = new RegExp([
+  '(?<num>\\d+(?:[.,]\\d+)*(?:[%₪]|°(?:[CF](?![A-Za-z]))?)?[¼-¾⅐-⅞]?|[¼-¾⅐-⅞])',
+  '(?<sup>[²³¹⁰ⁱ⁴-ⁿ]+)',
+  '(?<times>[xX](?=\\d))',
+  "(?<word>[\\p{L}\\p{M}]+(?:(?<=[A-Za-z])['′]+)?)",
+  '(?<gap>[ \\t\\u00a0]+)',
+  '(?<blank>_+|□)',
+  '(?<root>[√∛∜])',
+  '(?<open>[(\\[])',
+  '(?<close>[)\\]])',
+  '(?<op>[-+−–×÷*·∙⋅/=≠≈≤≥<>^±])',
+  '(?<other>[\\s\\S])',
+].join('|'), 'gu')
 
-// Leaves the surrounding sentence's unmatched parentheses outside the run.
-function balance(run) {
-  let head = '', tail = ''
-  const count = c => run.split(c).length - 1
-  while (run.startsWith('(') && count('(') > count(')')) {
-    const [m] = run.match(/^\([ \t\u00a0]*/)
-    head += m
-    run = run.slice(m.length)
+const MATH = new Set(['num', 'var', 'sup', 'blank', 'root', 'open', 'close', 'op'])
+const OPERAND = new Set(['num', 'var', 'blank'])
+// A lone number, or an unspaced date, time, fraction or range, stays as it is.
+const PLAIN = /^\d+(?:(?:[%₪]|°[CF]?)?[-–/.:,]\d+)*(?:[%₪]|°[CF]?)?$/
+
+function tokenize(text) {
+  const tokens = []
+  for (const m of text.matchAll(TOKEN)) {
+    let [type] = Object.entries(m.groups).find(([, v]) => v !== undefined)
+    if (type === 'word' && /^[A-Za-zα-ωΑ-Ω]$/.test(m[0])) type = 'var'
+    if (type === 'times') type = 'op'
+    tokens.push({ type, text: m[0], at: m.index })
   }
-  while (run.endsWith(')') && count(')') > count('(')) {
-    const [m] = run.match(/[ \t\u00a0]*\)$/)
-    tail = m + tail
-    run = run.slice(0, -m.length)
+  // The nearest token on each side that is not a space.
+  let last
+  for (const t of tokens) {
+    t.prev = last
+    if (t.type !== 'gap') last = t
   }
-  return [head, run, tail]
+  last = undefined
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    tokens[i].next = last
+    if (tokens[i].type !== 'gap') last = tokens[i]
+  }
+  const glued = (a, b) => a && b && a.at + a.text.length === b.at
+  const ends = t => t && (OPERAND.has(t.type) || t.type === 'close' || t.type === 'sup')
+  const starts = t => t && (OPERAND.has(t.type) || t.type === 'open' || t.type === 'root')
+  for (const t of tokens) {
+    const { prev, next, text: s } = t
+    // "?" is a blank next to an operator ("= ?"), and otherwise the sentence's question mark.
+    if (s === '?') {
+      const afterWord = glued(prev, t) && (prev.type === 'word' || prev.type === 'var')
+      if (!afterWord && !ends(prev) && (prev?.type === 'op' || prev?.type === 'open' || next?.type === 'op')) t.type = 'blank'
+    // ":" divides only when spaced alike on both sides, so "שאלה 3: 5 + 2" keeps its label outside.
+    } else if (s === ':') {
+      if (ends(prev) && glued(prev, t) === glued(t, next)) t.type = 'op'
+    // "5 x 3" multiplies. "2x" is a variable.
+    } else if ((s === 'x' || s === 'X') && ends(prev) && starts(next) && glued(prev, t) === glued(t, next)) {
+      t.type = 'op'
+    // The hyphen in "ב-5" or "בְּ-5" joins a Hebrew prefix, it is not a minus.
+    } else if (/^[-–]$/.test(s) && glued(prev, t) && glued(t, next) && /[\p{Script=Hebrew}]$/u.test(prev.text)) {
+      t.type = 'prefix'
+    }
+  }
+  return tokens
 }
 
-const isolate = (text, open, close) => text.replace(RUN, m => {
-  if (m.startsWith('&')) return m
-  const [head, run, tail] = balance(m)
-  return !OPERATOR.test(run) || PLAIN.test(run) ? m : head + open + run + close + tail
-})
+// Whether what stands next to a run may belong to the same expression, so the run is only a part.
+function joined(tokens, from, to) {
+  return [[from, -1], [to, 1]].some(([i, step]) => {
+    let j = i + step
+    const spaced = tokens[j]?.type === 'gap'
+    if (spaced) j += step
+    const t = tokens[j]
+    if (!t || t.text === '\n' || t.type === 'prefix') return false
+    // A Latin word ("sin x", "cm") or a sign that is not handled ("|", "→", "$").
+    if (/^[A-Za-zα-ωΑ-Ω]{2}|^[A-Za-z]['′]|[\p{Sm}\p{Sc}\\]/u.test(t.text)) return true
+    return !spaced && !(step < 0 ? /^[,;:"'״׳“”‘’„—]$/ : /^[.,;:?!"'״׳“”‘’„—]$/).test(t.text)
+  })
+}
 
-// For HTML element content: escapes, then isolates. Never for an attribute, <title> or <textarea>.
-const show = s => isolate(esc(s), '<bdi dir="ltr">', '</bdi>')
+// The [start, end) of the expression in tokens[from..to], or nothing when it must stay as it is.
+function expression(text, tokens, from, to) {
+  const bare = tokens.slice(from, to + 1).filter(t => t.type !== 'gap')
+  const gluedAt = i => i > 0 && i < bare.length && bare[i - 1].at + bare[i - 1].text.length === bare[i].at
+  // A list label such as "1) " is not part of what follows it.
+  let first = OPERAND.has(bare[0].type) && bare[1]?.text === ')' && bare[2] && bare[2].at > bare[1].at + 1 ? 2 : 0
+  let end = bare.length
+  // The surrounding sentence's unmatched brackets stay outside. Any other unmatched one is doubt.
+  const open = [], unmatched = new Set()
+  for (let i = first; i < end; i++) {
+    if (bare[i].type === 'open') open.push(i)
+    else if (bare[i].type === 'close') {
+      if (!open.length) unmatched.add(i)
+      else if (bare[open.pop()].text !== (bare[i].text === ')' ? '(' : '[')) return
+    }
+  }
+  for (const i of open) unmatched.add(i)
+  while (first < end && bare[first].type === 'open' && unmatched.has(first)) first++
+  while (first < end && bare[end - 1].type === 'close' && unmatched.has(end - 1)) end--
+  for (const i of unmatched) if (i >= first && i < end) return
+
+  let wanted = true, operator = false, operand = false
+  for (let i = first; i < end; i++) {
+    const t = bare[i], prev = bare[i - 1]
+    if (t.type === 'op') {
+      // A leading operator is a sign only when written against its number: "-5", not "- 5".
+      if (wanted && (i === first || prev.type === 'open') && !(/^[-+−±]$/.test(t.text) && gluedAt(i + 1))) return
+      wanted = operator = true
+    } else if (t.type === 'root') {
+      if (!wanted && !gluedAt(i)) return
+      wanted = operator = true
+    } else if (t.type === 'open') {
+      if (!wanted) {
+        if (!gluedAt(i)) return
+        operator = true
+      }
+      wanted = true
+    } else if (t.type === 'close' || t.type === 'sup') {
+      if (wanted || (t.type === 'sup' && !gluedAt(i))) return
+    } else {
+      // Two operands in a row are one only as "2x" or "(x + 1)y". "2 1/2" is not handled.
+      if (!wanted && !(t.type === 'var' && gluedAt(i) && (prev.type === 'num' || prev.type === 'close'))) return
+      wanted = false
+      operand = true
+    }
+  }
+  // A trailing "=" asks for the result. Before a word it joins the expression to that word.
+  if (wanted) {
+    let after = tokens[to + 1]
+    if (after?.type === 'gap') after = tokens[to + 2]
+    if (bare[end - 1]?.text !== '=' || (after && /^[\p{L}\p{M}]/u.test(after.text))) return
+  }
+  if (!operand || !operator) return
+  const start = bare[first].at, stop = bare[end - 1].at + bare[end - 1].text.length
+  return PLAIN.test(text.slice(start, stop)) ? undefined : [start, stop]
+}
+
+function expressions(text) {
+  const tokens = tokenize(text), found = []
+  for (let i = 0; i < tokens.length; i++) {
+    if (!MATH.has(tokens[i].type)) continue
+    let to = i
+    for (let j = i + 1; j < tokens.length && (MATH.has(tokens[j].type) || tokens[j].type === 'gap'); j++) {
+      if (tokens[j].type !== 'gap') to = j
+    }
+    const range = !joined(tokens, i, to) && expression(text, tokens, i, to)
+    if (range) found.push(range)
+    i = to
+  }
+  return found
+}
+
+// Finds the expressions in the whole text, then keeps its first `max` characters, so a cut never
+// changes what counts as an expression or leaves a mark open.
+function isolate(value, open, close, encode, max = Infinity) {
+  const text = String(value ?? '')
+  let out = '', done = 0
+  for (const [start, end] of expressions(text)) {
+    if (start >= max) break
+    out += encode(text.slice(done, start)) + open + encode(text.slice(start, Math.min(end, max))) + close
+    done = Math.min(end, max)
+  }
+  return out + encode(text.slice(done, max))
+}
+
+// For HTML element content: isolates and escapes. Never for an attribute, <title> or <textarea>.
+const show = s => isolate(s, '<bdi dir="ltr">', '</bdi>', esc)
 // For plain text (tab title, Telegram): Unicode LRI ... PDI instead of markup. Does not escape.
-const showPlain = s => isolate(String(s ?? ''), '\u2066', '\u2069')
+const showPlain = (s, max) => isolate(s, '\u2066', '\u2069', t => t, max)
 
 const day = ms => new Date(ms).toLocaleDateString('he-IL', { timeZone: 'Asia/Jerusalem', day: 'numeric', month: 'numeric' })
 
@@ -297,9 +420,9 @@ export function telegramText(name, a, url) {
     else { earned += s * q.points; total += q.points }
     const mark = s === null ? '⏳' : s === 1 ? '✅' : s === 0 ? '❌' : '🟡'
     const got = s === null ? 'עוד לא נבדק' : `${num(s * q.points)} מתוך ${q.points} נק'`
-    const lines = [`${mark} שאלה ${i + 1} · ${got}`, showPlain(q.q.slice(0, 150))]
-    lines.push(`✍️ התשובה שניתנה: ${showPlain(String(q.options ? pick(q, a.answers[i]) : a.answers[i] || '—').slice(0, 300))}`)
-    if (s !== 1) lines.push(`🎯 התשובה הנכונה: ${showPlain(String(q.options ? pick(q, q.correct) : q.answer).slice(0, 300))}`)
+    const lines = [`${mark} שאלה ${i + 1} · ${got}`, showPlain(q.q, 150)]
+    lines.push(`✍️ התשובה שניתנה: ${showPlain(q.options ? pick(q, a.answers[i]) : a.answers[i] || '—', 300)}`)
+    if (s !== 1) lines.push(`🎯 התשובה הנכונה: ${showPlain(q.options ? pick(q, q.correct) : q.answer, 300)}`)
     if (feedback) lines.push(`💬 ${showPlain(feedback)}`)
     return lines.join('\n')
   })
