@@ -1,4 +1,4 @@
-import { gradable } from './grade.js'
+import { gradable, written } from './grade.js'
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 
@@ -255,6 +255,10 @@ fieldset{border:0;margin:0;padding:0;min-width:0}
 .verdict{font-weight:700;margin-bottom:.4rem}
 .verdict.ok,.verdict.mid,.verdict.bad{background:none}
 .mine{background:var(--bg);border-radius:10px;padding:.5rem .7rem;margin:.4rem 0}
+.why{overflow-wrap:anywhere}
+.opt .bidi{min-width:0;overflow-wrap:anywhere}
+.try-status{font-weight:600}
+@media print{.practice,.try-status{display:none!important}.answer[hidden]{display:block!important}}
 .err{color:var(--bad);font-weight:600}
 .login{max-width:24rem;margin:12vh auto 0;text-align:center}
 .login form{display:grid;gap:.8rem;margin-top:1.2rem}
@@ -285,14 +289,24 @@ const tone = score => (score >= 85 ? 'ok' : score >= 60 ? 'mid' : 'bad')
 export const login = (name, isNew, error) => page(`העבודות של ${name}`, `
 <div class="login">
   <h1>שלום ${esc(name)} 👋</h1>
-  <p>${isNew ? 'בוחרים קוד סודי שקל לזכור (לפחות 4 תווים). זה יהיה קוד הכניסה מעכשיו.' : 'מה הקוד הסודי?'}</p>
+  <p>${isNew ? 'בוחרים קוד סודי שקל לזכור (לפחות 6 תווים). זה יהיה קוד הכניסה מעכשיו.' : 'מה הקוד הסודי?'}</p>
   <form method="post" action="/login">
-    <input type="password" name="code" aria-label="קוד סודי" required minlength="4" maxlength="64" autofocus
+    <input type="password" name="code" aria-label="קוד סודי" required minlength="${isNew ? 6 : 4}" maxlength="64" autofocus
       autocomplete="${isNew ? 'new-password' : 'current-password'}">
     ${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}
     <button>${isNew ? 'שמירה וכניסה' : 'כניסה'}</button>
   </form>
 </div>`)
+
+// How long a locked sign-in still has to wait, said kindly.
+export function waitMessage(ms) {
+  const total = Math.ceil(ms / 60_000), h = Math.floor(total / 60), m = total % 60
+  const hours = h && (h === 1 ? 'שעה' : h === 2 ? 'שעתיים' : `${h} שעות`)
+  const minutes = m && (m === 1 ? 'דקה' : m === 2 ? 'שתי דקות' : `${m} דקות`)
+  // "and" is written onto a word, and with a hyphen before a digit.
+  const time = hours && minutes ? `${hours} ו${/^\d/.test(minutes) ? '-' : ''}${minutes}` : hours || minutes
+  return `עשינו כמה ניסיונות, ועכשיו זמן להפסקה קטנה 🙂 אפשר לנסות שוב בעוד ${time}. אם הקוד נשכח, אפשר לבקש עזרה מההורים.`
+}
 
 const SCHOOL_SITES = [['גלים', 'https://pro.galim.org.il/?lang=he'], ['אופק', 'https://myofek.cet.ac.il/he']]
 
@@ -511,17 +525,60 @@ f.addEventListener('submit', e => {
 </script>`)
 }
 
+// A second try at a missed choice question, for practice: checked on the page, nothing is sent or stored.
+// The answer is visible until this script hides it, so it is never lost. ES5, for the children's old tablets.
+const PRACTICE_SCRIPT = `
+;[].forEach.call(document.querySelectorAll('.practice'), function (box) {
+  var card = box.parentNode, status = card.querySelector('.try-status'), answer = card.querySelector('.answer')
+  function show(text) {
+    box.hidden = true
+    answer.hidden = false
+    status.textContent = text
+    answer.focus()
+  }
+  box.querySelector('.check').addEventListener('click', function () {
+    var picked = [].filter.call(box.querySelectorAll('input'), function (el) { return el.checked })
+      .map(function (el) { return el.value }).join()
+    if (!picked) status.textContent = 'קודם בוחרים תשובה'
+    else if (picked === box.getAttribute('data-right')) show('✓ נכון! (בתרגול)')
+    else status.textContent = '✗ עוד לא. אפשר לנסות שוב, או להראות את התשובה'
+  })
+  box.querySelector('.reveal').addEventListener('click', function () { show('') })
+  box.addEventListener('change', function () { status.textContent = '' })
+  answer.hidden = true
+  box.hidden = false
+})`
+
+// The answer (the marked options and the explanation) wrapped so that the script can hold it back.
+function practice(q, i, picked, answer) {
+  const kind = q.type === 'single' ? 'radio' : 'checkbox'
+  const right = [q.correct].flat().sort((x, y) => x - y)
+  return `<div class="practice" data-right="${right.join()}" hidden>
+<fieldset><legend>אפשר לנסות שוב. זה רק לתרגול, הציון לא משתנה</legend>
+${q.type === 'multi' ? '<p class="hint">אפשר לסמן יותר מתשובה אחת</p>' : ''}
+${q.options.map((o, j) => `<label class="opt"><input type="${kind}" name="try${i}" value="${j}" autocomplete="off"><span class="bidi">${show(o)}</span>${picked.has(j) ? '<span class="meta" style="flex:none">הבחירה הקודמת</span>' : ''}</label>`).join('')}
+</fieldset>
+<div class="actions">
+  <button type="button" class="check">בדיקה</button>
+  <button type="button" class="ghost reveal">להראות את התשובה</button>
+</div>
+</div>
+<p class="try-status" role="status"></p>
+<div class="answer" tabindex="-1">${answer}</div>`
+}
+
 const verdict = s => s === null ? ['mid', '⏳ ממתין לבדיקה'] : s === 1 ? ['ok', '✓ נכון'] : s === 0 ? ['bad', '✗ לא נכון'] : ['mid', '◐ נכון חלקית']
 
 // posted: the answers of a send that found the homework already submitted.
 export function result(a, posted) {
   const late = posted ? lateAnswers(a, posted) : ''
+  let practising = false
   const question = (q, i) => {
     const r = a.results[i], ans = a.answers[i]
     const [cls, label] = r.unreadable ? ['mid', '📷 צריך לצלם שוב'] : verdict(r.score)
     // A parent's correction replaces what explained the old score: the grader's feedback and the answer key.
     const fix = r.correction
-    let body
+    let body, picked
     if (r.unreadable) {
       body = `${r.feedback ? `<p class="bidi">${show(r.feedback)}</p>` : ''}
 ${photoSlot(a, i, { src: true, busy: 'בודקים את התמונה…', reload: true })}`
@@ -530,7 +587,7 @@ ${photoSlot(a, i, { src: true, busy: 'בודקים את התמונה…', reload
 ${r.feedback && !fix ? `<p class="bidi">${show(r.feedback)}</p>` : ''}
 ${r.score !== null && r.score < 1 ? `<p class="meta">תשובה לדוגמה:</p><p class="bidi">${show(q.answer)}</p>` : ''}`
     } else {
-      const picked = new Set(q.type === 'single' ? [ans] : ans)
+      picked = new Set(q.type === 'single' ? [ans] : ans)
       const right = new Set(fix ? [] : q.type === 'single' ? [q.correct] : q.correct)
       body = q.options.map((o, j) => {
         const state = right.has(j) ? 'right' : picked.has(j) && !fix ? 'wrong' : ''
@@ -539,11 +596,20 @@ ${r.score !== null && r.score < 1 ? `<p class="meta">תשובה לדוגמה:</p
       }).join('')
     }
     const corrected = fix ? `<p class="meta">✏️ הורה תיקן את הציון</p>${fix.note ? `<p class="bidi">${show(fix.note)}</p>` : ''}` : ''
-    return `<div class="card q">${qtext(q, i, 'div')}<div class="verdict ${cls}">${label}</div>${corrected}${body}</div>`
+    // Not while a grade can still change (a photo may yet be retaken), and not after a correction, which may
+    // be of a wrong answer key that the explanation repeats.
+    const why = q.explanation && !fix && r.score !== null ? `<p class="meta">הסבר:</p><p class="bidi why">${show(q.explanation)}</p>` : ''
+    let answer = body + why
+    if (!written(q) && !fix && r.score < 1) {
+      practising = true
+      answer = practice(q, i, picked, answer)
+    }
+    return `<div class="card q">${qtext(q, i, 'div')}<div class="verdict ${cls}">${label}</div>${corrected}${answer}</div>`
   }
   const waiting = a.results.filter(gradable).length
   const unreadable = a.results.filter(r => r.unreadable).length
   const retakeOnly = unreadable && !waiting
+  const cards = a.questions.map(question).join('')
   return page(a.title, `${header(a)}
 <div class="score">
   ${a.score === null ? `<span class="num mid">${retakeOnly ? '📷' : '⏳'}</span>` : `<span class="num ${tone(a.score)}">${a.score}</span>`}
@@ -554,9 +620,9 @@ ${r.score !== null && r.score < 1 ? `<p class="meta">תשובה לדוגמה:</p
 <p class="err" role="alert">שיעורי הבית כבר הוגשו, ומה שנכתב כאן לא נשלח. <span id="kept"></span> אפשר לבקש מהורה לפתוח את העבודה מחדש.</p>
 <div id="written">${late}</div>
 </div>
-${a.questions.map(question).join('')}
+${cards}
 <div class="actions noprint"><button type="button" class="ghost" onclick="print()">🖨 הדפסה</button></div>
-<script>${draftScript(a, !!late)}${unreadable ? PHOTO_SCRIPT : ''}</script>`)
+<script>${draftScript(a, !!late)}${unreadable ? PHOTO_SCRIPT : ''}</script>${practising ? `\n<script>${PRACTICE_SCRIPT}</script>` : ''}`)
 }
 
 // JSON inside <script>: "</script>" in an answer must not end the script.
