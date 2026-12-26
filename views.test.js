@@ -4,6 +4,7 @@ import { assignment, result, home, telegramText } from './views.js'
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 const bdi = s => `<bdi dir="ltr">${s}</bdi>`
+const iso = s => `\u2066${s}\u2069`
 
 const make = (over = {}) => ({
   id: 'abc', title: 't', subject: 's', intro: '', passage: '', source_url: '', created_at: 0, submitted_at: 0, score: 50,
@@ -47,6 +48,28 @@ test('an expression that is not fully recognised is left as it was', () => {
   ])
 })
 
+test('a carriage return ends a line, as a textarea sends it', () => {
+  check(['התשובה {20 - 5 = 15}\r\nכי ככה', '{12 - 5}\r\n{8 - 3}\r\nסוף', 'x\r\n{5 + 3}'])
+  const a = make({ answers: ['התשובה 20 - 5 = 15\r\nכי ככה'] })
+  assert.ok(result(a).includes(bdi('20 - 5 = 15')))
+  assert.ok(telegramText('Dana', a, 'https://dana.example.com/a/1').join('\n').includes(iso('20 - 5 = 15')))
+})
+
+test('a list label with a closing bracket stays outside', () => {
+  check([
+    'א) {12 - 5 = ?}', '(א) {20 - 5 = ?}', 'תרגיל ב) {8 - 3}', 'א] {8 - 3}', '(א] {8 - 3}', 'א) {(5 + 3) × 2}',
+    'א) {-5 + 3}', 'א) {? + 3 = 8}', '1) {? + 3 = 8}', '(א) {__ + 3 = 8}', '1) {12 - 5 = ?}', 'א. {12 - 5 = ?}',
+  ])
+})
+
+test('a detached percent or degree sign leaves the text as it was', () => {
+  check(['כמה זה 20 - 5 %?', '50 % + 10', '% 5 - 3', 'בחוץ 25 - 5 ° היום', '5 - 2 °C'])
+})
+
+test('a maqaf joins a Hebrew prefix, and an ellipsis is punctuation', () => {
+  check(['מ־{3 + 4 = ?}', 'כמה זה ב־{20 - 5} ?', 'בְּ־{5 + 3}', 'ב־5 בבוקר', 'התשובה היא {12 - 5 = 7}…', 'אז…{8 - 3}', '{8 - 3} …'])
+})
+
 test('other text is only escaped', () => {
   for (const text of ['ב-5 בבוקר', 'בְּ-5 בַּבֹּקֶר', '3-5', '3–5', '25/12/2026', '25.12', '10:30', 'שלום לכולם', 'Read the story.', "it's", '']) {
     assert.equal(shown(text), esc(text), text)
@@ -87,6 +110,7 @@ test("a parent's note on a correction is isolated and escaped", () => {
 test('5,000 characters of anything the tokenizer accepts are quick', () => {
   const units = [
     '1', '.', ',', ' ', '\t', '\u00a0', '\n', '(', ')', '[', ']', '+', '-', '−', '–', '×', '÷', '*', '·', '/', ':', '=', '≠', '<', '>', '^', '±',
+    '\r', '\r\n', '…', '־', 'א) ', ') ', '] ', ' %', ' °', 'מ־1', '1\r\n', ') ? + ',
     '?', '_', '□', 'x', 'a', 'ab', 'א', 'בְּ', "'", '%', '₪', '°', '°C', '²', '½', '√', '!', '|', '$',
     '.1', ',1', '1.', '1 ', '1+', '1-', '1/', '1:', '1 : ', '1%-', '1°C.', 'x+', '2x', '1(', ')1', '√(', 'ב-1', '1 x ',
   ]
@@ -101,8 +125,6 @@ test('5,000 characters of anything the tokenizer accepts are quick', () => {
     assert.ok(performance.now() - started < 500, JSON.stringify(text.slice(0, 20)))
   }
 })
-
-const iso = s => `\u2066${s}\u2069`
 
 test('the tab title uses isolate characters, not markup', () => {
   const a = make({ title: 'תרגיל 12 - 5' })

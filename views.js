@@ -49,15 +49,16 @@ function tokenize(text) {
     // "?" is a blank next to an operator ("= ?"), and otherwise the sentence's question mark.
     if (s === '?') {
       const afterWord = glued(prev, t) && (prev.type === 'word' || prev.type === 'var')
-      if (!afterWord && !ends(prev) && (prev?.type === 'op' || prev?.type === 'open' || next?.type === 'op')) t.type = 'blank'
+      const afterLabel = prev?.type === 'close' && !glued(prev, t) && next?.type === 'op' && starts(next.next)
+      if (afterLabel || (!afterWord && !ends(prev) && (prev?.type === 'op' || prev?.type === 'open' || next?.type === 'op'))) t.type = 'blank'
     // ":" divides only when spaced alike on both sides, so "שאלה 3: 5 + 2" keeps its label outside.
     } else if (s === ':') {
       if (ends(prev) && glued(prev, t) === glued(t, next)) t.type = 'op'
     // "5 x 3" multiplies. "2x" is a variable.
     } else if ((s === 'x' || s === 'X') && ends(prev) && starts(next) && glued(prev, t) === glued(t, next)) {
       t.type = 'op'
-    // The hyphen in "ב-5" or "בְּ-5" joins a Hebrew prefix, it is not a minus.
-    } else if (/^[-–]$/.test(s) && glued(prev, t) && glued(t, next) && /[\p{Script=Hebrew}]$/u.test(prev.text)) {
+    // The hyphen or maqaf in "ב-5" or "בְּ־5" joins a Hebrew prefix, it is not a minus.
+    } else if (/^[-–־]$/.test(s) && glued(prev, t) && glued(t, next) && /[\p{Script=Hebrew}]$/u.test(prev.text)) {
       t.type = 'prefix'
     }
   }
@@ -71,10 +72,10 @@ function joined(tokens, from, to) {
     const spaced = tokens[j]?.type === 'gap'
     if (spaced) j += step
     const t = tokens[j]
-    if (!t || t.text === '\n' || t.type === 'prefix') return false
-    // A Latin word ("sin x", "cm") or a sign that is not handled ("|", "→", "$").
-    if (/^[A-Za-zα-ωΑ-Ω]{2}|^[A-Za-z]['′]|[\p{Sm}\p{Sc}\\]/u.test(t.text)) return true
-    return !spaced && !(step < 0 ? /^[,;:"'״׳“”‘’„—]$/ : /^[.,;:?!"'״׳“”‘’„—]$/).test(t.text)
+    if (!t || t.text === '\n' || t.text === '\r' || t.type === 'prefix') return false
+    // A Latin word ("sin x", "cm"), a detached unit ("5 %") or a sign that is not handled ("|", "→", "$").
+    if (/^[A-Za-zα-ωΑ-Ω]{2}|^[A-Za-z]['′]|[\p{Sm}\p{Sc}\\%°]/u.test(t.text)) return true
+    return !spaced && !(step < 0 ? /^[,;:"'״׳“”‘’„—…]$/ : /^[.,;:?!"'״׳“”‘’„—…]$/).test(t.text)
   })
 }
 
@@ -138,7 +139,8 @@ function expression(text, tokens, from, to) {
 function expressions(text) {
   const tokens = tokenize(text), found = []
   for (let i = 0; i < tokens.length; i++) {
-    if (!MATH.has(tokens[i].type)) continue
+    // A closing bracket and a space at the start is a list label ("א) ", "(א) "), not part of the run.
+    if (!MATH.has(tokens[i].type) || (tokens[i].type === 'close' && tokens[i + 1]?.type === 'gap')) continue
     let to = i
     for (let j = i + 1; j < tokens.length && (MATH.has(tokens[j].type) || tokens[j].type === 'gap'); j++) {
       if (tokens[j].type !== 'gap') to = j
