@@ -7,6 +7,8 @@ Lets a parent's AI assistant set homework for their kids, and gives each kid a s
 - The assistant writes assignments for one kid: pick-one, pick-all-that-apply, free-text, or a photo of notebook work.
 - Each kid opens their own host name (`<slug>.<BASE_DOMAIN>`), signs in with a code, and answers on screen or prints the page.
 - Choice questions are graded in the app. Text and photo answers are graded by an LLM (through OpenRouter) against the model answer the assistant wrote.
+- Each question can carry a short explanation of the right answer, which the kid sees only after sending, once that answer has a grade. A parent's correction hides it.
+- A choice question that was not fully right offers another try before showing the answer. It is for practice only: nothing is sent or stored, and the score stays. The kid can also just show the answer.
 - Each photo is saved on the server as soon as it is chosen. If the grader cannot read one, it gets no score and the kid can replace just that photo.
 - The score can be sent to the parent on Telegram.
 - The assistant reads past answers and scores to fit the next assignment to what the kid got wrong.
@@ -120,6 +122,8 @@ Deleted rows are overwritten in the file (`secure_delete`), not just unlinked.
 **Logs** hold assignment ids and error text, with a stack trace for unexpected errors. When grading fails, the log line and the Telegram alert can carry up to 200 characters of the provider's error reply.
 
 **On the kid's device:** draft typed and chosen answers stay in the browser's `localStorage` until the assignment is sent (logging out does not clear them). Photos are not stored or cached on the device by the app.
+
+**After sending**, the result page's source holds the right answers and explanations, also while a practice try still hides them on screen. The score is fixed by then.
 
 **Guards:**
 - `/mcp` needs the bearer token, compared in constant time, and is never served on a kid host name. Both secrets must be 32+ characters or the app does not start.
