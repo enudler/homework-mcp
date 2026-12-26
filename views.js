@@ -2,6 +2,202 @@ import { gradable } from './grade.js'
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 
+// In a right-to-left paragraph the browser reorders "12 - 5" to "5 - 12", so arithmetic is isolated
+// left to right. A part of an expression is never isolated (that moves it to the wrong side of the
+// rest): when in doubt the text is left as it is. One pass over the text, no backtracking.
+const TOKEN = new RegExp([
+  '(?<num>\\d+(?:[.,]\\d+)*(?:%|°(?:[CF](?![A-Za-z]))?)?[¼-¾⅐-⅞]?|[¼-¾⅐-⅞])',
+  '(?<sup>[²³¹⁰ⁱ⁴-ⁿ]+)',
+  '(?<times>[xX](?=\\d))',
+  "(?<word>[\\p{L}\\p{M}]+(?:(?<=[A-Za-z])['′]+)?)",
+  '(?<gap>[ \\t\\u00a0]+)',
+  '(?<blank>_+|□)',
+  '(?<unit>₪)',
+  '(?<root>[√∛∜])',
+  '(?<open>[(\\[])',
+  '(?<close>[)\\]])',
+  '(?<op>[-+−–×÷*·∙⋅/=≠≈≤≥<>^±])',
+  '(?<other>[\\s\\S])',
+].join('|'), 'gu')
+
+const MATH = new Set(['num', 'var', 'sup', 'blank', 'root', 'open', 'close', 'op', 'unit'])
+const OPERAND = new Set(['num', 'var', 'blank'])
+const ends = t => t && (OPERAND.has(t.type) || t.type === 'close' || t.type === 'sup' || t.type === 'unit')
+// A lone number, or an unspaced date, time, fraction or range, stays as it is.
+const PLAIN = /^(?:₪\s?)?\d+(?:(?:%|\s?₪|°[CF]?)?[-–/.:,](?:₪\s?)?\d+)*(?:%|\s?₪|°[CF]?)?$/
+
+function tokenize(text) {
+  const tokens = []
+  for (const m of text.matchAll(TOKEN)) {
+    let [type] = Object.entries(m.groups).find(([, v]) => v !== undefined)
+    if (type === 'word' && /^[A-Za-zα-ωΑ-Ω]$/.test(m[0])) type = 'var'
+    if (type === 'times') type = 'op'
+    tokens.push({ type, text: m[0], at: m.index })
+  }
+  // The nearest token on each side that is not a space.
+  let last
+  for (const t of tokens) {
+    t.prev = last
+    if (t.type !== 'gap') last = t
+  }
+  last = undefined
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    tokens[i].next = last
+    if (tokens[i].type !== 'gap') last = tokens[i]
+  }
+  const glued = (a, b) => a && b && a.at + a.text.length === b.at
+  const starts = t => t && (OPERAND.has(t.type) || t.type === 'open' || t.type === 'root')
+  for (const t of tokens) {
+    const { prev, next, text: s } = t
+    // The bracket of a list label written against its number, "א)12", is not part of the run.
+    if (s === ')' && glued(prev, t) && /^\p{Script=Hebrew}$/u.test(prev.text)) t.type = 'prefix'
+    // "?" is a blank next to an operator ("= ?"), and otherwise the sentence's question mark.
+    if (s === '?') {
+      const afterWord = glued(prev, t) && (prev.type === 'word' || prev.type === 'var')
+      const afterLabel = prev?.type === 'close' && !glued(prev, t) && next?.type === 'op' && starts(next.next)
+      if (afterLabel || (!afterWord && !ends(prev) && (prev?.type === 'op' || prev?.type === 'open' || next?.type === 'op'))) t.type = 'blank'
+    // ":" divides only when spaced alike on both sides, so "שאלה 3: 5 + 2" keeps its label outside.
+    } else if (s === ':') {
+      if (ends(prev) && glued(prev, t) === glued(t, next)) t.type = 'op'
+    // "5 x 3" multiplies. "2x" is a variable.
+    } else if ((s === 'x' || s === 'X') && ends(prev) && starts(next) && glued(prev, t) === glued(t, next)) {
+      t.type = 'op'
+    // The hyphen or maqaf in "ב-5" or "בְּ־5" joins a Hebrew prefix, it is not a minus.
+    } else if (/^[-–־]$/.test(s) && glued(prev, t) && glued(t, next) && /[\p{Script=Hebrew}]$/u.test(prev.text)) {
+      t.type = 'prefix'
+    }
+  }
+  return tokens
+}
+
+// Whether what stands next to a run may belong to the same expression, so the run is only a part.
+function joined(tokens, from, to) {
+  return [[from, -1], [to, 1]].some(([i, step]) => {
+    let j = i + step
+    const spaced = tokens[j]?.type === 'gap'
+    if (spaced) j += step
+    const t = tokens[j]
+    if (!t || t.text === '\n' || t.text === '\r' || t.type === 'prefix') return false
+    // A Latin word ("sin x", "cm"), a detached unit ("5 %") or a sign that is not handled ("|", "→", "$").
+    if (/^[A-Za-zα-ωΑ-Ω]{2}|^[A-Za-z]['′]|[\p{Sm}\p{Sc}\\%°]/u.test(t.text)) return true
+    return !spaced && !(step < 0 ? /^[,;:"'״׳“”‘’„—…]$/ : /^[.,;:?!"'״׳“”‘’„—…]$/).test(t.text)
+  })
+}
+
+// The [start, end) of the expression in tokens[from..to], or nothing when it must stay as it is.
+function expression(text, tokens, from, to) {
+  const bare = tokens.slice(from, to + 1).filter(t => t.type !== 'gap')
+  const gluedAt = i => i > 0 && i < bare.length && bare[i - 1].at + bare[i - 1].text.length === bare[i].at
+  // A list label such as "1) " is not part of what follows it.
+  let first = OPERAND.has(bare[0].type) && bare[1]?.text === ')' && bare[2] && bare[2].at > bare[1].at + 1 ? 2 : 0
+  let end = bare.length
+  // The surrounding sentence's unmatched brackets stay outside. Any other unmatched one is doubt.
+  const open = [], unmatched = new Set()
+  for (let i = first; i < end; i++) {
+    if (bare[i].type === 'open') open.push(i)
+    else if (bare[i].type === 'close') {
+      if (!open.length) unmatched.add(i)
+      else if (bare[open.pop()].text !== (bare[i].text === ')' ? '(' : '[')) return
+    }
+  }
+  for (const i of open) unmatched.add(i)
+  while (first < end && bare[first].type === 'open' && unmatched.has(first)) first++
+  while (first < end && bare[end - 1].type === 'close' && unmatched.has(end - 1)) end--
+  for (const i of unmatched) if (i >= first && i < end) return
+
+  let wanted = true, operator = false, operand = false
+  for (let i = first; i < end; i++) {
+    const t = bare[i], prev = bare[i - 1]
+    if (t.type === 'op') {
+      // A leading operator is a sign only when written against its number: "-5", not "- 5".
+      if (wanted && (i === first || prev.type === 'open') && !(/^[-+−±]$/.test(t.text) && gluedAt(i + 1))) return
+      wanted = operator = true
+    } else if (t.type === 'root') {
+      if (!wanted && !gluedAt(i)) return
+      wanted = operator = true
+    } else if (t.type === 'open') {
+      if (!wanted) {
+        if (!gluedAt(i)) return
+        operator = true
+      }
+      wanted = true
+    } else if (t.type === 'close' || t.type === 'sup') {
+      if (wanted || (t.type === 'sup' && !gluedAt(i))) return
+    } else if (t.type === 'unit') {
+      // The shekel sign stands before or after its number: "₪5", "5 ₪", "? ₪".
+      if (wanted && !OPERAND.has(bare[i + 1]?.type)) return
+    } else {
+      // Two operands in a row are one only as "2x" or "(x + 1)y". "2 1/2" is not handled.
+      if (!wanted && !(t.type === 'var' && gluedAt(i) && (prev.type === 'num' || prev.type === 'close'))) return
+      wanted = false
+      operand = true
+    }
+  }
+  // A trailing "=" asks for the result. Before a word it joins the expression to that word.
+  if (wanted) {
+    let after = tokens[to + 1]
+    if (after?.type === 'gap') after = tokens[to + 2]
+    if (bare[end - 1]?.text !== '=' || (after && /^[\p{L}\p{M}]/u.test(after.text))) return
+  }
+  if (!operand || !operator) return
+  const start = bare[first].at, stop = bare[end - 1].at + bare[end - 1].text.length
+  return PLAIN.test(text.slice(start, stop)) ? undefined : [start, stop]
+}
+
+// Where a spaced bracket opens a remark after a complete expression: an unmatched one, "12 - 5
+// (בלי מחשבון)", or the points after an equation, "8 - 3 = ? (2)".
+function remarks(tokens, from, to) {
+  const open = []
+  for (let i = from; i <= to; i++) {
+    if (tokens[i].type === 'open') open.push(i)
+    else if (tokens[i].type === 'close') open.pop()
+  }
+  const points = to - 2
+  if (tokens[points]?.type === 'open' && tokens[to - 1].type === 'num' && tokens[to].type === 'close'
+    && tokens.slice(from, points).some(t => t.text === '=')) open.push(points)
+  return open.filter(i => i > from && tokens[i - 1].type === 'gap' && (ends(tokens[i].prev) || tokens[i].prev.text === '='))
+}
+
+function expressions(text) {
+  const tokens = tokenize(text), found = []
+  for (let i = 0; i < tokens.length; i++) {
+    // A closing bracket and a space at the start is a list label ("א) ", "(א) "), not part of the run.
+    if (!MATH.has(tokens[i].type) || (tokens[i].type === 'close' && tokens[i + 1]?.type === 'gap')) continue
+    let to = i
+    for (let j = i + 1; j < tokens.length && (MATH.has(tokens[j].type) || tokens[j].type === 'gap'); j++) {
+      if (tokens[j].type !== 'gap') to = j
+    }
+    // A run ends before a remark, and the next one starts at its bracket.
+    let from = i
+    for (const next of [...remarks(tokens, i, to), to + 2]) {
+      const end = next > to ? to : next - 2
+      const range = !joined(tokens, from, end) && expression(text, tokens, from, end)
+      if (range) found.push(range)
+      from = next
+    }
+    i = to
+  }
+  return found
+}
+
+// Finds the expressions in the whole text, then keeps its first `max` characters, so a cut never
+// changes what counts as an expression or leaves a mark open.
+function isolate(value, open, close, encode, max = Infinity) {
+  const text = String(value ?? '')
+  let out = '', done = 0
+  for (const [start, end] of expressions(text)) {
+    if (start >= max) break
+    out += encode(text.slice(done, start)) + open + encode(text.slice(start, Math.min(end, max))) + close
+    done = Math.min(end, max)
+  }
+  return out + encode(text.slice(done, max))
+}
+
+// For HTML element content: isolates and escapes. Never for an attribute, <title> or <textarea>.
+const show = s => isolate(s, '<bdi dir="ltr">', '</bdi>', esc)
+// For plain text (tab title, Telegram): Unicode LRI ... PDI instead of markup. Does not escape.
+const showPlain = (s, max) => isolate(s, '\u2066', '\u2069', t => t, max)
+
 const day = ms => new Date(ms).toLocaleDateString('he-IL', { timeZone: 'Asia/Jerusalem', day: 'numeric', month: 'numeric' })
 
 const CSS = `
@@ -81,7 +277,7 @@ const page = (title, body) => `<!doctype html>
 <html lang="he" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex">
-<title>${esc(title)}</title><style>${CSS}</style></head>
+<title>${esc(showPlain(title))}</title><style>${CSS}</style></head>
 <body><main>${body}</main></body></html>`
 
 const tone = score => (score >= 85 ? 'ok' : score >= 60 ? 'mid' : 'bad')
@@ -115,8 +311,8 @@ export function home(name, rows, hasCalendar, login) {
   const row = a => `
 <a class="card ${a.submitted_at ? '' : 'todo'}" href="/a/${a.id}">
   <span class="grow">
-    <span class="title bidi">${esc(a.title)}</span><br>
-    <span class="chip">${esc(a.subject)}</span>
+    <span class="title bidi">${show(a.title)}</span><br>
+    <span class="chip">${show(a.subject)}</span>
     <span class="meta">${a.questions.length} שאלות · ${a.submitted_at ? `הוגש ${day(a.submitted_at)}` : `נוסף ${day(a.created_at)}`}</span>
   </span>
   ${!a.submitted_at ? '<span class="go">להתחיל ←</span>'
@@ -149,14 +345,14 @@ ${days.map((d, n) => {
 
 const header = a => `
 <div class="top noprint"><a href="/">→ לכל המשימות</a></div>
-<span class="chip">${esc(a.subject)}</span>
-<h1 class="bidi">${esc(a.title)}</h1>
+<span class="chip">${show(a.subject)}</span>
+<h1 class="bidi">${show(a.title)}</h1>
 <p class="name-line">שם: ____________________ &nbsp; תאריך: ____________</p>
-${a.intro ? `<p class="bidi">${esc(a.intro)}</p>` : ''}
+${a.intro ? `<p class="bidi">${show(a.intro)}</p>` : ''}
 ${a.source_url ? `<p><a class="btn read" href="${esc(a.source_url)}" target="_blank" rel="noopener">📖 לקריאת הטקסט</a></p>` : ''}
-${a.passage ? `<div class="passage bidi">${esc(a.passage)}</div>` : ''}`
+${a.passage ? `<div class="passage bidi">${show(a.passage)}</div>` : ''}`
 
-const qtext = (q, i, tag, attrs = '') => `<${tag}${attrs} class="qt"><span class="n">${i + 1}.</span><span class="bidi">${esc(q.q)}</span></${tag}>`
+const qtext = (q, i, tag, attrs = '') => `<${tag}${attrs} class="qt"><span class="n">${i + 1}.</span><span class="bidi">${show(q.q)}</span></${tag}>`
 
 // One photo answer: the chosen file is shrunk and saved on the server at once.
 const photoSlot = (a, i, { src, saved, busy, reload }) => `<div class="photo" data-url="/a/${a.id}/photo/${i}" data-busy="${busy}"${saved ? ' data-state="saved"' : ''}${reload ? ' data-reload' : ''}>
@@ -253,7 +449,7 @@ ${photoSlot(a, i, { src: saved.includes(i), saved: saved.includes(i), busy: 'ש�
     const kind = q.type === 'single' ? 'radio' : 'checkbox'
     return `<div class="card q"><fieldset>${qtext(q, i, 'legend')}
 ${q.type === 'multi' ? '<p class="hint">אפשר לסמן יותר מתשובה אחת</p>' : ''}
-${q.options.map((o, j) => `<label class="opt"><input type="${kind}" name="q${i}" value="${j}"><span class="bidi">${esc(o)}</span></label>`).join('')}
+${q.options.map((o, j) => `<label class="opt"><input type="${kind}" name="q${i}" value="${j}"><span class="bidi">${show(o)}</span></label>`).join('')}
 </fieldset></div>`
   }
   return page(a.title, `${header(a)}
@@ -300,22 +496,22 @@ export function result(a) {
     const fix = r.correction
     let body
     if (r.unreadable) {
-      body = `${r.feedback ? `<p class="bidi">${esc(r.feedback)}</p>` : ''}
+      body = `${r.feedback ? `<p class="bidi">${show(r.feedback)}</p>` : ''}
 ${photoSlot(a, i, { src: true, busy: 'בודקים את התמונה…', reload: true })}`
     } else if (q.type === 'text' || q.type === 'photo') {
-      body = `${q.type === 'photo' && ans ? `<img class="shot" alt="" src="/a/${a.id}/photo/${i}" onerror="this.hidden=true">` : `<div class="mine bidi">${ans ? esc(ans) : '<span class="meta">לא נכתבה תשובה</span>'}</div>`}
-${r.feedback && !fix ? `<p class="bidi">${esc(r.feedback)}</p>` : ''}
-${r.score !== null && r.score < 1 ? `<p class="meta">תשובה לדוגמה:</p><p class="bidi">${esc(q.answer)}</p>` : ''}`
+      body = `${q.type === 'photo' && ans ? `<img class="shot" alt="" src="/a/${a.id}/photo/${i}" onerror="this.hidden=true">` : `<div class="mine bidi">${ans ? show(ans) : '<span class="meta">לא נכתבה תשובה</span>'}</div>`}
+${r.feedback && !fix ? `<p class="bidi">${show(r.feedback)}</p>` : ''}
+${r.score !== null && r.score < 1 ? `<p class="meta">תשובה לדוגמה:</p><p class="bidi">${show(q.answer)}</p>` : ''}`
     } else {
       const picked = new Set(q.type === 'single' ? [ans] : ans)
       const right = new Set(fix ? [] : q.type === 'single' ? [q.correct] : q.correct)
       body = q.options.map((o, j) => {
         const state = right.has(j) ? 'right' : picked.has(j) && !fix ? 'wrong' : ''
         const note = [picked.has(j) && 'הבחירה שלך', right.has(j) && 'התשובה הנכונה'].filter(Boolean).join(' · ')
-        return `<div class="opt ${state}"><span class="bidi">${esc(o)}</span>${note ? `<span class="meta" style="flex:none">${note}</span>` : ''}</div>`
+        return `<div class="opt ${state}"><span class="bidi">${show(o)}</span>${note ? `<span class="meta" style="flex:none">${note}</span>` : ''}</div>`
       }).join('')
     }
-    const corrected = fix ? `<p class="meta">✏️ הורה תיקן את הציון</p>${fix.note ? `<p class="bidi">${esc(fix.note)}</p>` : ''}` : ''
+    const corrected = fix ? `<p class="meta">✏️ הורה תיקן את הציון</p>${fix.note ? `<p class="bidi">${show(fix.note)}</p>` : ''}` : ''
     return `<div class="card q">${qtext(q, i, 'div')}<div class="verdict ${cls}">${label}</div>${corrected}${body}</div>`
   }
   const waiting = a.results.filter(gradable).length
@@ -344,15 +540,15 @@ export function telegramText(name, a, url) {
     else { earned += s * q.points; total += q.points }
     const mark = retake ? '📷' : s === null ? '⏳' : s === 1 ? '✅' : s === 0 ? '❌' : '🟡'
     const got = retake ? 'צריך לצלם שוב' : s === null ? 'עוד לא נבדק' : `${num(s * q.points)} מתוך ${q.points} נק'`
-    const lines = [`${mark} שאלה ${i + 1} · ${got}`, q.q.slice(0, 150)]
-    lines.push(`✍️ התשובה שניתנה: ${String(q.options ? pick(q, a.answers[i]) : a.answers[i] || '—').slice(0, 300)}`)
-    if (s !== 1) lines.push(`🎯 התשובה הנכונה: ${String(q.options ? pick(q, q.correct) : q.answer).slice(0, 300)}`)
-    if (feedback) lines.push(`💬 ${feedback}`)
+    const lines = [`${mark} שאלה ${i + 1} · ${got}`, showPlain(q.q, 150)]
+    lines.push(`✍️ התשובה שניתנה: ${showPlain(q.options ? pick(q, a.answers[i]) : a.answers[i] || '—', 300)}`)
+    if (s !== 1) lines.push(`🎯 התשובה הנכונה: ${showPlain(q.options ? pick(q, q.correct) : q.answer, 300)}`)
+    if (feedback) lines.push(`💬 ${showPlain(feedback)}`)
     return lines.join('\n')
   })
   const open = [unreadable && `צריך לצלם שוב: ${unreadable}`, pending && `${pending} שאלות עוד לא נבדקו`].filter(Boolean).join(', ')
   const head = [
-    `📝 ${name} · הוגש: ${a.title} (${a.subject})`,
+    `📝 ${name} · הוגש: ${showPlain(a.title)} (${showPlain(a.subject)})`,
     `ציון: ${a.score ?? '—'}${open ? ` (${unreadable ? 'לא סופי' : 'זמני'}, ${open})` : ''}`,
     total ? `חישוב: ${num(earned)} נקודות מתוך ${num(total)} = ${a.score}%` : '',
     'בחירה מרובה: כל בחירה נכונה מוסיפה וכל בחירה שגויה מורידה. שאלה פתוחה או תמונה: הבודק נותן 0, חצי או מלא. תמונה שאי אפשר לקרוא לא מקבלת ניקוד ומצלמים אותה שוב.',
