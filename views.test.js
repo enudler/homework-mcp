@@ -79,6 +79,11 @@ test('every place that shows text isolates arithmetic', () => {
   for (const n of [1, 2]) has(list, n)
 })
 
+test("a parent's note on a correction is isolated and escaped", () => {
+  const a = make({ results: [{ score: 1, correction: { original: 0, note: '<b> כי 12 - 5 = 7' } }] })
+  assert.ok(result(a).includes(`<p class="bidi">&lt;b&gt; כי ${bdi('12 - 5 = 7')}</p>`))
+})
+
 test('5,000 characters of anything the tokenizer accepts are quick', () => {
   const units = [
     '1', '.', ',', ' ', '\t', '\u00a0', '\n', '(', ')', '[', ']', '+', '-', '−', '–', '×', '÷', '*', '·', '/', ':', '=', '≠', '<', '>', '^', '±',
