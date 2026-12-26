@@ -45,3 +45,31 @@ test('parseGrades takes unreadable for a photo only, and it wins over a score', 
     [2, { score: 0.5, feedback: '' }],
   ])
 })
+
+const allTypes = [
+  { type: 'single', q: 'x', options: ['a', 'b'], correct: 0 },
+  { type: 'multi', q: 'x', options: ['a', 'b'], correct: [1] },
+  { type: 'text', q: 'x', answer: 'y' },
+  { type: 'photo', q: 'x', answer: 'y' },
+]
+const explained = explanation => validateQuestions(allTypes.map(q => ({ ...q, explanation })))
+
+test('every type of question keeps a trimmed explanation', () => {
+  for (const q of explained('  כי ככה \n')) assert.equal(q.explanation, 'כי ככה', q.type)
+  for (const q of explained(` ${'a'.repeat(600)} `)) assert.equal(q.explanation.length, 600, q.type)
+})
+
+test('a missing or blank explanation is left out of the question', () => {
+  for (const explanation of [undefined, null, '', '  \n\t']) {
+    for (const q of explained(explanation)) assert.ok(!('explanation' in q), `${q.type} ${JSON.stringify(explanation)}`)
+  }
+})
+
+test('an explanation that is not text, or too long, is rejected', () => {
+  for (const q of allTypes) {
+    for (const explanation of [5, 0, false, {}, ['a']]) {
+      assert.throws(() => validateQuestions([{ ...q, explanation }]), { message: 'question 1: explanation must be text' })
+    }
+    assert.throws(() => validateQuestions([{ ...q, explanation: 'a'.repeat(601) }]), { message: 'question 1: explanation must be at most 600 characters' })
+  }
+})
