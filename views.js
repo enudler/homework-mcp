@@ -260,7 +260,7 @@ th,td{border:1px solid var(--line);padding:.3rem .5rem;text-align:start;vertical
 .print-answer{display:none}
 .actions{display:flex;flex-wrap:wrap;gap:.7rem;margin-top:1.2rem}
 .score{display:flex;align-items:center;gap:1rem;margin:1rem 0}
-.score .num{font-size:2.6rem;font-weight:800;line-height:1;border-radius:20px;padding:.9rem 1.2rem;font-variant-numeric:tabular-nums}
+.score .num{flex:none;font-size:2.6rem;font-weight:800;line-height:1;border-radius:20px;padding:.9rem 1.2rem;font-variant-numeric:tabular-nums}
 .verdict{font-weight:700;margin-bottom:.4rem}
 .verdict.ok,.verdict.mid,.verdict.bad{background:none}
 .mine{background:var(--bg);border-radius:10px;padding:.5rem .7rem;margin:.4rem 0}
