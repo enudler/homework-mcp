@@ -289,14 +289,24 @@ const tone = score => (score >= 85 ? 'ok' : score >= 60 ? 'mid' : 'bad')
 export const login = (name, isNew, error) => page(`העבודות של ${name}`, `
 <div class="login">
   <h1>שלום ${esc(name)} 👋</h1>
-  <p>${isNew ? 'בוחרים קוד סודי שקל לזכור (לפחות 4 תווים). זה יהיה קוד הכניסה מעכשיו.' : 'מה הקוד הסודי?'}</p>
+  <p>${isNew ? 'בוחרים קוד סודי שקל לזכור (לפחות 6 תווים). זה יהיה קוד הכניסה מעכשיו.' : 'מה הקוד הסודי?'}</p>
   <form method="post" action="/login">
-    <input type="password" name="code" aria-label="קוד סודי" required minlength="4" maxlength="64" autofocus
+    <input type="password" name="code" aria-label="קוד סודי" required minlength="${isNew ? 6 : 4}" maxlength="64" autofocus
       autocomplete="${isNew ? 'new-password' : 'current-password'}">
     ${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}
     <button>${isNew ? 'שמירה וכניסה' : 'כניסה'}</button>
   </form>
 </div>`)
+
+// How long a locked sign-in still has to wait, said kindly.
+export function waitMessage(ms) {
+  const total = Math.ceil(ms / 60_000), h = Math.floor(total / 60), m = total % 60
+  const hours = h && (h === 1 ? 'שעה' : h === 2 ? 'שעתיים' : `${h} שעות`)
+  const minutes = m && (m === 1 ? 'דקה' : m === 2 ? 'שתי דקות' : `${m} דקות`)
+  // "and" is written onto a word, and with a hyphen before a digit.
+  const time = hours && minutes ? `${hours} ו${/^\d/.test(minutes) ? '-' : ''}${minutes}` : hours || minutes
+  return `עשינו כמה ניסיונות, ועכשיו זמן להפסקה קטנה 🙂 אפשר לנסות שוב בעוד ${time}. אם הקוד נשכח, אפשר לבקש עזרה מההורים.`
+}
 
 const SCHOOL_SITES = [['גלים', 'https://pro.galim.org.il/?lang=he'], ['אופק', 'https://myofek.cet.ac.il/he']]
 
