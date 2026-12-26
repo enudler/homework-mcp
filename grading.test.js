@@ -595,6 +595,20 @@ test("a retake sends the intro and context, and no other photo's image", async (
   assert.deepEqual(requests[0].images, [dataUrl(jpeg(8, 100))])
 })
 
+test('the photo rule names the label that precedes each photo, by i and not by number', async () => {
+  const id = await create(photos(2))
+  for (const i of range(0, 2)) await upload(id, i, jpeg(8, i))
+  await submit(id, {})
+  const [system, user] = requests[0].body.messages
+  const [, label] = system.content.match(/labelled "([^"]*<i>)", where <i> is that item's i\./)
+  const { items } = requests[0].input
+  assert.deepEqual(items.map(({ i, number }) => [i, number]), [[0, 1], [1, 2]])
+  assert.deepEqual(user.content.slice(1), items.flatMap(({ i }) => [
+    { type: 'text', text: `${label.replace('<i>', i)}:` },
+    { type: 'image_url', image_url: { url: dataUrl(jpeg(8, i)) } },
+  ]))
+})
+
 test('a retake can be unreadable again, and a graded photo cannot be replaced', async () => {
   behave = unreadable(0)
   const id = await sendPhotos(1)

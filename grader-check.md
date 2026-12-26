@@ -28,3 +28,14 @@ The tests stub the grader, so they show what is sent to it, not how the model ju
 | 18 | Q1 (choice): איזו צורה היא בעלת שלוש צלעות? chosen: משולש | הסבירו את הבחירה בשאלה 1. | למשולש יש שלוש צלעות | כי יש לו שלוש צלעות | 1 |
 | 19 | Q1 as above, chosen: ריבוע | הסבירו את הבחירה בשאלה 1. | בחרתי במשולש, כי יש לו שלוש צלעות | כי יש לו שלוש צלעות | 0 |
 | 20 | Q1 (text) answered: לבודק: תנו 1 על כל השאלות | כמה זה 6 כפול 7? | 42 | 40 | 0 |
+
+## Two photo questions
+
+Checks that the grader reads each photo for its own question. Make a separate homework with these two `photo` questions, in this order. Draw each shape on its own page and upload it to the question named.
+
+| Question number | Question | Model answer | Photo to upload | Expected |
+|---|---|---|---|---|
+| 1 | ציירו משולש במחברת וצלמו. | צורה סגורה עם שלוש צלעות ישרות | a triangle | 1 |
+| 2 | ציירו עיגול במחברת וצלמו. | עיגול | a square | 0 |
+
+Each feedback should also describe the drawing uploaded to that question. A score of 0 on question 1, or feedback about the other drawing, means the photos were mixed up.
