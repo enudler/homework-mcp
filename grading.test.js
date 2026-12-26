@@ -1,15 +1,24 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+
+// A file, so a test can prepare a row as an earlier process would have left it.
+const dir = mkdtempSync(join(tmpdir(), 'homework-grading-'))
+const DB_PATH = join(dir, 'test.db')
 
 const fake = {
-  SECRET: 's'.repeat(32), MCP_TOKEN: 't'.repeat(32), KIDS: 'dana:Dana', BASE_DOMAIN: 'example.com', DB_PATH: ':memory:',
+  SECRET: 's'.repeat(32), MCP_TOKEN: 't'.repeat(32), KIDS: 'dana:Dana', BASE_DOMAIN: 'example.com', DB_PATH,
   OPENROUTER_API_KEY: 'fake-key', TELEGRAM_BOT_TOKEN: 'fake-token', TELEGRAM_CHAT_ID: '1',
 }
 const realEnv = { ...process.env }
 const realFetch = globalThis.fetch
 Object.assign(process.env, fake)
-const { handler } = await import('./server.js')
+const { handler, purgePhotos } = await import('./server.js')
+const db = new DatabaseSync(DB_PATH)
 const { telegramText } = await import('./views.js')
 
 // The measured size of one graded answer, in completion tokens (rounded).
@@ -47,6 +56,8 @@ globalThis.fetch = async (url, options) => {
 const server = http.createServer(handler).listen(0)
 test.after(() => {
   server.close()
+  db.close()
+  rmSync(dir, { recursive: true, force: true })
   globalThis.fetch = realFetch
   for (const k of Object.keys(fake)) {
     if (k in realEnv) process.env[k] = realEnv[k]
@@ -715,4 +726,207 @@ test("correcting an unreadable photo drops the grader's request for a clearer on
   // The round in flight reports the corrected question without that request.
   assert.equal(reports().length, 1)
   assert.ok(!reports()[0].includes('made-up feedback'))
+})
+
+// ---- reopening
+
+const reopen = id => tool('reopen_assignment', { id })
+
+test('after a reopen the page is filled in, the score is gone and the homework counts as open', async t => {
+  const id = await create([choice, { type: 'multi', q: 'q', options: ['a', 'b', 'c'], correct: [0] }, text(3), ...photos(1)])
+  await upload(id, 3, jpeg(8, 1))
+  await submit(id, [['q0', '1'], ['q1', '0'], ['q1', '2'], ['q2', 'made-up <answer>']])
+  const openCount = async () => (await tool('get_stats', {})).kids[0].open
+  const before = await openCount()
+
+  assert.deepEqual(await reopen(id), { id, url: `https://dana.example.com/a/${id}`, reopened: true, photos_missing: [] })
+  const got = await get(id)
+  assert.deepEqual([got.score, got.submitted, got.reopened, got.waiting], [null, null, true, 0])
+  assert.equal((await tool('list_assignments', { kid: 'dana' })).find(a => a.id === id).reopened, true)
+  assert.equal(await openCount(), before + 1)
+  assert.match(await homeRow(id), /נפתח שוב/)
+
+  const html = await page(id)
+  assert.match(html, /name="q0" value="1" checked>/)
+  assert.doesNotMatch(html, /name="q0" value="0" checked>/)
+  for (const [j, checked] of [[0, true], [1, false], [2, true]]) assert.equal(html.includes(`name="q1" value="${j}" checked>`), checked)
+  assert.ok(html.includes('maxlength="5000">made-up &lt;answer&gt;</textarea>'))
+  assert.ok(html.includes(`src="/a/${id}/photo/3"`))
+
+  forward(t, 40)
+  purgePhotos()
+  assert.equal(await bytes(id, 3), jpeg(8, 1).toString())
+})
+
+// The shared clock moves along, so later tests do not start in the past.
+const forward = (t, days) => {
+  clock += days * 86_400_000
+  t.mock.timers.tick(days * 86_400_000)
+}
+
+test('a resend keeps a correction only on an unchanged answer, grades the rest and reports once', async () => {
+  behave = gradedAs(0, 'made-up old feedback')
+  const id = await create(texts(3))
+  await submit(id, { q0: 'first', q1: 'second\r\nline', q2: 'third' })
+  await correct(id, 1, 1, 'note on the first')
+  await correct(id, 2, 0.5, 'note on the second')
+  await reopen(id)
+  requests = []
+  sent = []
+  behave = () => {}
+  await submit(id, { q0: 'first, changed', q1: 'second\nline', q2: 'third' })
+  await settle()
+  assert.deepEqual(requests.map(indexes), [[0, 2]])
+  const got = await get(id)
+  assert.deepEqual([got.scores, got.score, got.reopened], [[1, 0.5, 1], 83, false])
+  assert.deepEqual(got.corrections.map(c => [c.question, c.note]), [[2, 'note on the second']])
+  assert.equal(reports().length, 1)
+
+  // Nothing changed: graded again all the same, corrections kept, one more report.
+  await reopen(id)
+  requests = []
+  sent = []
+  await submit(id, { q0: 'first, changed', q1: 'second\nline', q2: 'third' })
+  await settle()
+  assert.deepEqual(requests.map(indexes), [[0, 2]])
+  assert.deepEqual((await get(id)).corrections.map(c => c.question), [2])
+  assert.equal(reports().length, 1)
+})
+
+test('an empty send scores 0, and gets its real score once reopened and filled in', async () => {
+  const id = await create([choice, text(2)])
+  await submit(id, {})
+  assert.equal((await get(id)).score, 0)
+  await reopen(id)
+  await submit(id, { q0: '0', q1: 'made-up answer' })
+  assert.equal((await get(id)).score, 100)
+})
+
+test('a refused reopen says why and changes nothing', async () => {
+  const id = await create(texts(1))
+  const open_ = await create(texts(1))
+  await submit(id, answered(1))
+  await reopen(id)
+  const before = [await get(id), await get(open_)]
+  const refused = async (args, message) => {
+    const res = await toolResult('reopen_assignment', args)
+    assert.deepEqual([res.isError, res.content[0].text], [true, message], JSON.stringify(args))
+  }
+  for (const args of [{}, { id: 'unknown' }, { id: 5 }, { id: null }]) await refused(args, 'assignment not found')
+  for (const other of [id, open_]) await refused({ id: other }, 'this homework was not submitted yet')
+  assert.deepEqual([await get(id), await get(open_)], before)
+})
+
+test('the reopen_assignment tool is listed, and limited to the parent asking', async () => {
+  const { tools } = await rpc('tools/list')
+  const t = tools.find(t => t.name === 'reopen_assignment')
+  assert.match(t.description, /only when the parent asks/)
+  assert.deepEqual(t.annotations, { destructiveHint: true })
+  assert.deepEqual(t.inputSchema.required, ['id'])
+})
+
+test('a reopen is refused while the homework or a retake is being graded', async () => {
+  const busy = 'this homework is being graded right now, try again in a minute'
+  const id = await create(texts(1))
+  let release = holdAll()
+  const done = submit(id, answered(1))
+  await untilRequests(1)
+  assert.equal((await toolResult('reopen_assignment', { id })).content[0].text, busy)
+  release[0]()
+  await done
+  assert.equal((await reopen(id)).reopened, true)
+
+  behave = unreadable(0)
+  const photo = await sendPhotos(1)
+  requests = []
+  release = holdAll()
+  const again = retake(photo)
+  await untilRequests(1)
+  assert.equal((await toolResult('reopen_assignment', { id: photo })).content[0].text, busy)
+  release[0]()
+  await again
+  assert.equal((await reopen(photo)).reopened, true)
+})
+
+test('on a reopened homework the same photo keeps its correction and another one drops it', async () => {
+  const id = await create(photos(2))
+  for (const i of [0, 1]) await upload(id, i, jpeg(8, i))
+  await submit(id, {})
+  await correct(id, 1, 0)
+  await correct(id, 2, 0)
+  await reopen(id)
+  assert.equal((await upload(id, 0, jpeg(8, 0))).status, 204)
+  assert.equal((await upload(id, 1, jpeg(8, 50))).status, 204)
+  assert.deepEqual((await get(id)).corrections.map(c => c.question), [1])
+  requests = []
+  await submit(id, {})
+  assert.deepEqual(requests.map(r => r.images), [[dataUrl(jpeg(8, 50))]])
+  assert.deepEqual(await scores(id), [0, 1])
+})
+
+test('a photo sent in the form as a data URL follows the same rule', async () => {
+  const id = await create(photos(2))
+  const url = fill => `data:image/jpeg;base64,${jpeg(8, fill).toString('base64')}`
+  await submit(id, { q0: url(1), q1: url(2) })
+  await correct(id, 1, 0)
+  await correct(id, 2, 0)
+  await reopen(id)
+  await submit(id, { q0: url(1), q1: url(3) })
+  assert.deepEqual(await scores(id), [0, 1])
+})
+
+test('a purged photo keeps its answer and result, and a new upload of it is graded', async t => {
+  behave = gradedAs(0.5, 'made-up feedback')
+  const id = await create(photos(2))
+  for (const i of [0, 1]) await upload(id, i, jpeg(8, i))
+  await submit(id, {})
+  forward(t, 31)
+  purgePhotos()
+  assert.deepEqual((await reopen(id)).photos_missing, [1, 2])
+  const html = await page(id)
+  assert.equal(html.split('התמונה כבר נשלחה. אפשר לצלם חדשה.').length, 3)
+  assert.ok(!html.includes(`src="/a/${id}/photo/0"`))
+  requests = []
+  behave = () => {}
+  await upload(id, 1, jpeg(8, 9))
+  await submit(id, {})
+  assert.deepEqual(requests.map(indexes), [[1]])
+  const got = await get(id)
+  assert.deepEqual([got.scores, got.untrusted_child_text.answers, got.untrusted_child_text.feedback[0]], [[0.5, 1], ['📷 תמונה', '📷 תמונה'], 'made-up feedback'])
+})
+
+for (const [name, fail] of Object.entries(failures)) {
+  test(`a resend whose grading fails with ${name} keeps answers and corrections, and is retried`, async t => {
+    t.mock.method(console, 'error', () => {})
+    const id = await create(texts(2))
+    await submit(id, answered(2))
+    await correct(id, 1, 0.5)
+    await reopen(id)
+    behave = fail
+    await submit(id, { q0: 'made-up answer 0', q1: 'changed' })
+    let got = await get(id)
+    assert.deepEqual([got.scores, got.untrusted_child_text.answers[1], got.corrections.length], [[0.5, null], 'changed', 1])
+    behave = () => {}
+    requests = []
+    t.mock.timers.tick(121_000)
+    await open(id)
+    assert.deepEqual(requests.map(indexes), [[1]])
+    got = await get(id)
+    assert.deepEqual([got.scores, got.corrections.length], [[0.5, 1], 1])
+  })
+}
+
+test('a reopened row left by an earlier process sends correctly, with or without old results', async () => {
+  for (const results of [null, JSON.stringify([{ score: 0.5, correction: { original: 0, at: 1 } }, { score: 0 }])]) {
+    const id = await create(texts(2))
+    db.prepare('UPDATE assignments SET answers = ?, results = ? WHERE id = ?').run(JSON.stringify(['kept', 'old']), results, id)
+    assert.equal((await get(id)).reopened, true)
+    requests = []
+    sent = []
+    await submit(id, { q0: 'kept', q1: 'new' })
+    await settle()
+    assert.deepEqual(requests.map(indexes), [results ? [1] : [0, 1]])
+    assert.deepEqual(await scores(id), [results ? 0.5 : 1, 1])
+    assert.equal(reports().length, 1)
+  }
 })

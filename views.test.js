@@ -301,3 +301,24 @@ test('an unreadable photo shows arithmetic in its question and feedback in the r
   assert.ok(lines.includes(`פתרו: ${iso('12 - 5 = ?')}`))
   assert.ok(lines.includes(`💬 לא רואים את ${iso('20 - 8')}, צלמו שוב`))
 })
+
+test('a reopened homework is filled in, escaped, with the sent text isolated only outside the textarea', () => {
+  const answer = '12 - 5 ואז </textarea><b>'
+  const html = assignment(make({ submitted_at: null, answers: [answer] }))
+  assert.ok(html.includes(`maxlength="5000">${esc(answer)}</textarea>`))
+  assert.ok(html.includes(`<p class="mine bidi">${bdi('12 - 5')} ואז &lt;/textarea&gt;&lt;b&gt;</p>`))
+  assert.ok(!assignment(make({ submitted_at: null, answers: null })).includes('id="before0"'))
+})
+
+test('a late send is shown back, escaped and isolated', () => {
+  const a = make({
+    questions: [{ type: 'text', q: 'q', answer: 'a', points: 1 }, { type: 'multi', q: 'q', options: ['8 - 3', '<i>'], correct: [0], points: 1 }],
+    answers: ['', []], results: [{ score: 0 }, { score: 0 }],
+  })
+  const html = result(a, ['12 - 5 ואז <b>', [0, 1]])
+  assert.ok(html.includes('id="unsent">'))
+  assert.ok(html.includes(`<p class="mine bidi">${bdi('12 - 5')} ואז &lt;b&gt;</p>`))
+  assert.ok(html.includes(`<p class="mine bidi">${bdi('8 - 3')}, &lt;i&gt;</p>`))
+  assert.ok(result(a, ['', []]).includes('<div id="written"></div>'))
+  assert.ok(result(a).includes('id="unsent" hidden>'))
+})
