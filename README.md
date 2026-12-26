@@ -94,6 +94,7 @@ There are no risky switches: every tool is always on, guarded by the bearer toke
 | `create_assignment` | A new assignment for one kid | Adds an assignment the kid sees at once |
 | `list_assignments` | One kid's assignments, newest first, with scores: 20 by default (`limit`, up to 100), older ones with `before`, and the total | No |
 | `get_assignment` | Questions, scores, and the kid's answers with the grader's feedback | No |
+| `correct_grade` | Changes the score of one question of a submitted assignment, with an optional note to the kid | Changes that score and the total; the original score is kept |
 | `delete_assignment` | Deletes an assignment with its answers and photos | Deletes it, for good |
 | `get_stats` | Counts and averages per kid, the 20 newest scores, and what grading has cost (tokens, USD) | No |
 | `set_school_login` | Saves a kid's Ministry of Education user code and password, shown on their page behind a reveal. No tool reads them back | Saves or replaces the school login |
@@ -104,8 +105,8 @@ The kid's answers and the feedback on them come back under `untrusted_child_text
 ## Security and privacy
 
 **Stored** in the SQLite file (`data/`, the `homework-data` volume), unencrypted:
-- assignments, the kid's answers, scores and grader feedback, kept until `delete_assignment`;
-- notebook photos, stored as soon as they are chosen. Drafts are kept until the homework is submitted and then as `PHOTO_RETENTION_DAYS` says. An unreadable photo keeps all the photos of its assignment until it is retaken. Drafts of homework never submitted stay until `delete_assignment`;
+- assignments, the kid's answers, scores, grader feedback, and the parent's corrections and notes, kept until `delete_assignment`;
+- notebook photos, stored as soon as they are chosen. Drafts are kept until the homework is submitted and then as `PHOTO_RETENTION_DAYS` says. An unreadable photo keeps all the photos of its assignment until it is retaken or its grade is corrected. Drafts of homework never submitted stay until `delete_assignment`;
 - login codes as salted scrypt hashes;
 - each kid's school user code and password, in plain text, because the page has to show them;
 - grading cost per call (tokens, USD).
@@ -125,6 +126,7 @@ Deleted rows are overwritten in the file (`secure_delete`), not just unlinked.
 - The `Host` header decides the kid. A kid's sign-in cannot open another kid's assignments or photos.
 - Forms posted from another origin are refused. The cookie is `HttpOnly` and `SameSite=Lax`. Pages send a Content-Security-Policy that blocks other origins and framing.
 - All text written by the assistant, the grader or the kid is HTML-escaped on the pages.
+- The description of `correct_grade` tells the assistant to use it only when the parent asks, never because of the kid's text. This is guidance to the model, not an enforced check. The original score is kept and the result page says the score was corrected.
 
 **It never** signs in to the school sites, pays for anything, or sends the kid's name to the grader.
 
