@@ -10,7 +10,7 @@ import { scryptSync, createHmac } from 'node:crypto'
 const dir = mkdtempSync(join(tmpdir(), 'homework-login-'))
 const DB_PATH = join(dir, 'test.db')
 // A different kid per test, so that no count carries over.
-const KIDS = ['old', 'schedule', 'day', 'quiet', 'restart', 'reset', 'known', 'upgrade', 'forged', 'other', 'success', 'elsewhere', 'once', 'both', 'down', 'told']
+const KIDS = ['old', 'schedule', 'day', 'quiet', 'restart', 'reset', 'known', 'upgrade', 'forged', 'other', 'success', 'elsewhere', 'once', 'both', 'down', 'told', 'length']
 const SECRET = 's'.repeat(32)
 Object.assign(process.env, { SECRET, MCP_TOKEN: 't'.repeat(32), KIDS: KIDS.map(k => `${k}:${k}`).join(','), BASE_DOMAIN: 'example.com', DB_PATH })
 for (const k of ['OPENROUTER_API_KEY', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID', 'CALENDAR_URL']) delete process.env[k]
@@ -321,4 +321,19 @@ test('the page that starts a lock, and every locked page, says how long to wait'
   const locked = await login('told', 'right-code')
   assert.equal(locked.status, 429)
   assert.ok(locked.text.includes(waitMessage(2 * MIN)))
+})
+
+test('a new code needs 6 to 64 characters; an existing account counts any wrong code', async () => {
+  const page = await call('length', '/')
+  assert.ok(page.text.includes('לפחות 6 תווים') && page.text.includes('minlength="6"'))
+  for (const code of ['12345', 'x'.repeat(65)]) {
+    const res = await login('length', code)
+    assert.equal(res.status, 400)
+    assert.ok(res.text.includes('הקוד צריך להיות באורך 6 תווים לפחות'))
+  }
+  assert.ok((await call('length', '/')).text.includes('minlength="6"'))
+  assert.equal(await status('length', '123456'), 303)
+  assert.ok((await call('length', '/')).text.includes('minlength="4"'))
+  assert.equal(await status('length', '123'), 401)
+  assert.equal(count('length', ''), 1)
 })

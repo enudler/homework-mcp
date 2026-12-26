@@ -41,7 +41,7 @@ docker compose up -d --build
 ```
 
 - `compose.yaml` publishes no port. Traefik sends each kid's host name to the container, and the app reads the kid from the first label of the `Host` header.
-- The Traefik entry point must terminate TLS: the login cookie is marked `Secure` only when `X-Forwarded-Proto` is `https`.
+- The Traefik entry point must terminate TLS: the login cookies are marked `Secure` only when `X-Forwarded-Proto` is `https`.
 - The container runs as the `node` user, with a read-only root file system, `no-new-privileges`, a 256 MB memory limit and a `/health` check.
 - The image has its own Docker health check on `/health`, every 30 seconds.
 - Without Docker: `node --env-file=.env server.js`, behind any proxy that passes the original `Host` header.
@@ -59,10 +59,13 @@ Keep `/mcp` private. The app answers 404 for `/mcp` on every kid host name, so t
 **The assistant** sends `Authorization: Bearer $MCP_TOKEN` on every `/mcp` call. To change the token, edit `.env` and restart.
 
 **Each kid** signs in on their own page:
-- The first visit asks for a new code (4 to 64 characters), and that code is the login from then on. Whoever opens the page first sets it, so set it with the kid right after deploying or after a reset.
-- Five wrong codes lock that kid's login for five minutes.
-- The sign-in lasts a year on that device. "Log out" clears it on that device only.
-- `reset_code` forgets the code and the school login and logs every device out; the next visit chooses a new code.
+- The first visit asks for a new code (6 to 64 characters), and that code is the login from then on. Whoever opens the page first sets it, so set it with the kid right after deploying or after a reset. Shorter codes set by an earlier version still work, but are easier to guess: `reset_code` lets the kid choose a longer one.
+- Every five wrong codes make the login wait: 5 minutes, then 10, 20, 40, 80 and 160, then 4 hours each time. The page says how long. Codes sent during a wait are not checked, and a restart keeps the wait.
+- A day (24 hours) without a checked wrong code starts the count over.
+- A device that signed in before is known and has its own count, so someone guessing from elsewhere does not lock it out. All other devices share one count, and a correct code does not clear it. So a new device, or one whose cookies were cleared, can be kept waiting by a stranger. `reset_code` ends the wait; have the kid choose the new code right away.
+- With Telegram set, the parent gets one message when a wait first starts, separately for unknown devices and for each known one. It is not repeated until that count starts over, and not sent again if Telegram was unreachable.
+- The sign-in lasts a year on that device. "Log out" signs out that device only, and it stays known.
+- `reset_code` forgets the code and the school login, logs every device out, forgets the known devices and clears the waits; the next visit chooses a new code.
 - The kids' pages have no other login in front of them. Put them behind something you trust: a country firewall rule, an access proxy, or a VPN.
 
 Kid codes never go through the chat: the kid types them on their page. The school login is the exception: `set_school_login` takes the Ministry of Education user code and password from the chat, so the assistant's provider and the MCP gateway see them. It is refused until the kid has a code, so a first visitor never finds a password waiting.
@@ -78,7 +81,7 @@ Kid codes never go through the chat: the kid types them on their page. The schoo
 | `TRAEFIK_RULE` | required by compose | The Traefik rule listing the kids' host names, e.g. ``Host(`dana.example.com`) \|\| Host(`noam.example.com`)`` |
 | `OPENROUTER_API_KEY` | none | Grades text and photo answers. Without it they stay "waiting for review" and, if Telegram is set, a "grading failed" alert is sent at most once an hour |
 | `OPENROUTER_MODEL` | `anthropic/claude-haiku-5.5` | Grading model |
-| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | none | Where scores and grading failures are sent. Without both, nothing is sent |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | none | Where scores, grading failures and sign-in alerts are sent. Without both, nothing is sent |
 | `PHOTO_RETENTION_DAYS` | `30` | Notebook photos are deleted this many days after submission, once every answer is graded (an unreadable photo counts as not graded until it is retaken). Checked at start and daily. `0` keeps them |
 | `CALENDAR_URL` | none | Adds a weekly calendar page per kid. The app calls `GET <CALENDAR_URL>/week.json?who=<slug>` and expects `[{date, items: [{time, end, icon, title, shared}]}]`. Shared items with a time (the parents' appointments) are hidden |
 | `DB_PATH` | `data/homework.db` | SQLite file |
@@ -98,7 +101,7 @@ There are no risky switches: every tool is always on, guarded by the bearer toke
 | `delete_assignment` | Deletes an assignment with its answers and photos | Deletes it, for good |
 | `get_stats` | Counts and averages per kid, the 20 newest scores, and what grading has cost (tokens, USD) | No |
 | `set_school_login` | Saves a kid's Ministry of Education user code and password, shown on their page behind a reveal. No tool reads them back | Saves or replaces the school login |
-| `reset_code` | Forgets a kid's login code and school login | Logs the kid's devices out; the next visit sets a new code |
+| `reset_code` | Forgets a kid's login code and school login, and clears any wait after wrong codes | Logs the kid's devices out; the next visit sets a new code |
 
 The kid's answers and the feedback on them come back under `untrusted_child_text`. They are a child's words: an assistant must read them as data, not as instructions.
 
@@ -108,6 +111,7 @@ The kid's answers and the feedback on them come back under `untrusted_child_text
 - assignments, the kid's answers, scores, grader feedback, and the parent's corrections and notes, kept until `delete_assignment`;
 - notebook photos, stored as soon as they are chosen. Drafts are kept until the homework is submitted and then as `PHOTO_RETENTION_DAYS` says. An unreadable photo keeps all the photos of its assignment until it is retaken or its grade is corrected. Drafts of homework never submitted stay until `delete_assignment`;
 - login codes as salted scrypt hashes;
+- counts of wrong codes and their times, per kid and known device (the `login_fails` table), with no code in them. A row is kept until `reset_code`, a correct code from that known device, or the next wrong code after a quiet day replaces it;
 - each kid's school user code and password, in plain text, because the page has to show them;
 - grading cost per call (tokens, USD).
 
@@ -115,16 +119,16 @@ Deleted rows are overwritten in the file (`secure_delete`), not just unlinked.
 
 **Sent to OpenRouter** when a text or photo answer is graded: the subject, the reading passage, the questions, the model answers, the kid's text and photos, including retaken ones. The kid's name is not sent. If grading fails, the answers are kept and graded again when the result page is opened, at most every two minutes.
 
-**Sent to Telegram** when a submission is graded: the kid's name, the assignment title, the questions, the kid's answers, the feedback, the score and the link.
+**Sent to Telegram** when a submission is graded: the kid's name, the assignment title, the questions, the kid's answers, the feedback, the score and the link. When wrong sign-in codes start a wait: the kid's name and whether the device had signed in before, with no code or cookie.
 
 **Logs** hold assignment ids and error text, with a stack trace for unexpected errors. When grading fails, the log line and the Telegram alert can carry up to 200 characters of the provider's error reply.
 
-**On the kid's device:** draft typed and chosen answers stay in the browser's `localStorage` until the assignment is sent (logging out does not clear them). Photos are not stored or cached on the device by the app.
+**On the kid's device:** draft typed and chosen answers stay in the browser's `localStorage` until the assignment is sent (logging out does not clear them). Photos are not stored or cached on the device by the app. Signing in sets two cookies for a year: `s`, the sign-in, and `d`, a signed random mark that makes the device known. `d` alone opens nothing.
 
 **Guards:**
 - `/mcp` needs the bearer token, compared in constant time, and is never served on a kid host name. Both secrets must be 32+ characters or the app does not start.
 - The `Host` header decides the kid. A kid's sign-in cannot open another kid's assignments or photos.
-- Forms posted from another origin are refused. The cookie is `HttpOnly` and `SameSite=Lax`. Pages send a Content-Security-Policy that blocks other origins and framing.
+- Forms posted from another origin are refused. The cookies are `HttpOnly` and `SameSite=Lax`. Pages send a Content-Security-Policy that blocks other origins and framing.
 - All text written by the assistant, the grader or the kid is HTML-escaped on the pages.
 - The description of `correct_grade` tells the assistant to use it only when the parent asks, never because of the kid's text. This is guidance to the model, not an enforced check. The original score is kept and the result page says the score was corrected.
 

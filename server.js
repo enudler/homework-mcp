@@ -603,7 +603,8 @@ async function route(req, res) {
     const waiting = failures(kid, device).until - Date.now()
     if (waiting > 0) return html(res, view.login(name, !current, view.waitMessage(waiting)), 429)
     if (!current) {
-      if (code.length < 4 || code.length > 64) return html(res, view.login(name, true, 'הקוד צריך להיות באורך 4 תווים לפחות'), 400)
+      // Only for a new code: shorter codes set before this rule still sign in.
+      if (code.length < 6 || code.length > 64) return html(res, view.login(name, true, 'הקוד צריך להיות באורך 6 תווים לפחות'), 400)
       db.prepare('INSERT OR IGNORE INTO codes (kid, hash) VALUES (?, ?)').run(kid, hashCode(code))
     }
     const stored = codeHash(kid)

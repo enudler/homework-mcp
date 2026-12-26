@@ -285,9 +285,9 @@ const tone = score => (score >= 85 ? 'ok' : score >= 60 ? 'mid' : 'bad')
 export const login = (name, isNew, error) => page(`העבודות של ${name}`, `
 <div class="login">
   <h1>שלום ${esc(name)} 👋</h1>
-  <p>${isNew ? 'בוחרים קוד סודי שקל לזכור (לפחות 4 תווים). זה יהיה קוד הכניסה מעכשיו.' : 'מה הקוד הסודי?'}</p>
+  <p>${isNew ? 'בוחרים קוד סודי שקל לזכור (לפחות 6 תווים). זה יהיה קוד הכניסה מעכשיו.' : 'מה הקוד הסודי?'}</p>
   <form method="post" action="/login">
-    <input type="password" name="code" aria-label="קוד סודי" required minlength="4" maxlength="64" autofocus
+    <input type="password" name="code" aria-label="קוד סודי" required minlength="${isNew ? 6 : 4}" maxlength="64" autofocus
       autocomplete="${isNew ? 'new-password' : 'current-password'}">
     ${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}
     <button>${isNew ? 'שמירה וכניסה' : 'כניסה'}</button>
