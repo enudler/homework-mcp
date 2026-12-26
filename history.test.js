@@ -131,6 +131,21 @@ test('stats list the 20 last submitted and count all of them', async () => {
   assert.deepEqual(got.scores.map(s => s.submitted), got.scores.map(s => s.submitted).toSorted().toReversed())
 })
 
+test('correcting a submitted assignment without results builds them first', async () => {
+  const { content } = await call('create_assignment', {
+    kid: 'noam', title: 'made-up', subject: 's',
+    questions: [{ type: 'single', q: 'q', options: ['a', 'b'], correct: 0 }, { type: 'text', q: 'q', answer: 'a' }, { type: 'text', q: 'q', answer: 'a' }, { type: 'text', q: 'q', answer: 'a' }],
+  })
+  const { id } = JSON.parse(content[0].text)
+  // As after a stop between saving the answers and grading them.
+  db.prepare('UPDATE assignments SET submitted_at = ?, answers = ? WHERE id = ?').run(1000, JSON.stringify([0, 'made-up answer', 'made-up answer', '']), id)
+  const fixed = JSON.parse((await call('correct_grade', { id, question: 2, score: 0 })).content[0].text)
+  assert.deepEqual(fixed, { id, question: 2, original_score: null, score: 0, total: 33, waiting: 1 })
+  const got = JSON.parse((await call('get_assignment', { id })).content[0].text)
+  assert.deepEqual(got.scores, [1, 0, null, 0])
+  assert.equal(got.score, 33)
+})
+
 test('an old assignment with waiting answers is counted, outside the average and the 20 scores', async () => {
   const [old, ...newer] = (await create('roni', 22)).toReversed()
   newer.forEach((id, i) => submit(id, 2000 + i, 80))

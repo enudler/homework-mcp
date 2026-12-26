@@ -213,21 +213,24 @@ export function result(a) {
   const question = (q, i) => {
     const r = a.results[i], ans = a.answers[i]
     const [cls, label] = verdict(r.score)
+    // A parent's correction replaces what explained the old score: the grader's feedback and the answer key.
+    const fix = r.correction
     let body
     if (q.type === 'text' || q.type === 'photo') {
       body = `${q.type === 'photo' && ans ? `<img class="shot" alt="" src="/a/${a.id}/photo/${i}" onerror="this.hidden=true">` : `<div class="mine bidi">${ans ? esc(ans) : '<span class="meta">לא נכתבה תשובה</span>'}</div>`}
-${r.feedback ? `<p class="bidi">${esc(r.feedback)}</p>` : ''}
+${r.feedback && !fix ? `<p class="bidi">${esc(r.feedback)}</p>` : ''}
 ${r.score !== null && r.score < 1 ? `<p class="meta">תשובה לדוגמה:</p><p class="bidi">${esc(q.answer)}</p>` : ''}`
     } else {
       const picked = new Set(q.type === 'single' ? [ans] : ans)
-      const right = new Set(q.type === 'single' ? [q.correct] : q.correct)
+      const right = new Set(fix ? [] : q.type === 'single' ? [q.correct] : q.correct)
       body = q.options.map((o, j) => {
-        const state = right.has(j) ? 'right' : picked.has(j) ? 'wrong' : ''
+        const state = right.has(j) ? 'right' : picked.has(j) && !fix ? 'wrong' : ''
         const note = [picked.has(j) && 'הבחירה שלך', right.has(j) && 'התשובה הנכונה'].filter(Boolean).join(' · ')
         return `<div class="opt ${state}"><span class="bidi">${esc(o)}</span>${note ? `<span class="meta" style="flex:none">${note}</span>` : ''}</div>`
       }).join('')
     }
-    return `<div class="card q">${qtext(q, i, 'div')}<div class="verdict ${cls}">${label}</div>${body}</div>`
+    const corrected = fix ? `<p class="meta">✏️ הורה תיקן את הציון</p>${fix.note ? `<p class="bidi">${esc(fix.note)}</p>` : ''}` : ''
+    return `<div class="card q">${qtext(q, i, 'div')}<div class="verdict ${cls}">${label}</div>${corrected}${body}</div>`
   }
   const pending = a.results.filter(r => r.score === null).length
   return page(a.title, `${header(a)}
