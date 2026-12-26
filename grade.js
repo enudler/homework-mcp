@@ -9,9 +9,14 @@ export function validateQuestions(questions) {
     if (typeof q.q !== 'string' || !q.q.trim()) fail('q (the question text) is required')
     const points = q.points ?? 1
     if (typeof points !== 'number' || !Number.isFinite(points) || points <= 0) fail('points must be a positive number')
+    if (q.explanation != null && typeof q.explanation !== 'string') fail('explanation must be text')
+    const explanation = q.explanation?.trim()
+    if (explanation?.length > 600) fail('explanation must be at most 600 characters')
+    // Left out when there is none, so old and new questions without one look alike.
+    const why = explanation ? { explanation } : {}
     if (written(q)) {
       if (typeof q.answer !== 'string' || !q.answer.trim()) fail('answer (model answer) is required for text and photo questions')
-      return { type: q.type, q: q.q, answer: q.answer, points }
+      return { type: q.type, q: q.q, answer: q.answer, points, ...why }
     }
     if (!Array.isArray(q.options) || q.options.length < 2 || q.options.some(o => typeof o !== 'string' || !o.trim())) {
       fail('options must be at least 2 non-empty strings')
@@ -26,12 +31,12 @@ export function validateQuestions(questions) {
     const inRange = i => Number.isInteger(i) && i >= 0 && i < q.options.length
     if (q.type === 'single') {
       if (!inRange(q.correct)) fail('correct must be the 0-based index of the right option')
-      return { type: 'single', q: q.q, options: q.options, correct: q.correct, points }
+      return { type: 'single', q: q.q, options: q.options, correct: q.correct, points, ...why }
     }
     if (!Array.isArray(q.correct) || !q.correct.length || !q.correct.every(inRange) || new Set(q.correct).size !== q.correct.length) {
       fail('correct must be a non-empty array of distinct 0-based option indexes')
     }
-    return { type: 'multi', q: q.q, options: q.options, correct: q.correct, points }
+    return { type: 'multi', q: q.q, options: q.options, correct: q.correct, points, ...why }
   })
 }
 

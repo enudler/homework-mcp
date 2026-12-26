@@ -128,3 +128,31 @@ test('graderInput keeps 30 context entries of a long homework: the first 5 and t
   assert.deepEqual(numbers([49]), [...range(1, 5), ...range(37, 49), ...range(51, 62)])
   assert.ok(JSON.stringify(sentFor(a, [96, 97, 98, 99]).context_only).length < 25_000)
 })
+
+const allTypes = [
+  { type: 'single', q: 'x', options: ['a', 'b'], correct: 0 },
+  { type: 'multi', q: 'x', options: ['a', 'b'], correct: [1] },
+  { type: 'text', q: 'x', answer: 'y' },
+  { type: 'photo', q: 'x', answer: 'y' },
+]
+const explained = explanation => validateQuestions(allTypes.map(q => ({ ...q, explanation })))
+
+test('every type of question keeps a trimmed explanation', () => {
+  for (const q of explained('  כי ככה \n')) assert.equal(q.explanation, 'כי ככה', q.type)
+  for (const q of explained(` ${'a'.repeat(600)} `)) assert.equal(q.explanation.length, 600, q.type)
+})
+
+test('a missing or blank explanation is left out of the question', () => {
+  for (const explanation of [undefined, null, '', '  \n\t']) {
+    for (const q of explained(explanation)) assert.ok(!('explanation' in q), `${q.type} ${JSON.stringify(explanation)}`)
+  }
+})
+
+test('an explanation that is not text, or too long, is rejected', () => {
+  for (const q of allTypes) {
+    for (const explanation of [5, 0, false, {}, ['a']]) {
+      assert.throws(() => validateQuestions([{ ...q, explanation }]), { message: 'question 1: explanation must be text' })
+    }
+    assert.throws(() => validateQuestions([{ ...q, explanation: 'a'.repeat(601) }]), { message: 'question 1: explanation must be at most 600 characters' })
+  }
+})
