@@ -247,7 +247,7 @@ fieldset{border:0;margin:0;padding:0;min-width:0}
 .shot{display:block;max-width:100%;border-radius:12px;margin:.6rem 0}
 .shot[hidden]{display:none}
 .photo .status{font-weight:600}
-.photo[data-state=failed] .status{color:var(--bad)}
+.photo[data-state=failed] .status,.photo[data-state=late] .status{color:var(--bad)}
 .passage{background:#fffdf6;border:1px solid var(--line);border-radius:16px;padding:1rem 1.1rem;margin:.7rem 0}
 .actions{display:flex;flex-wrap:wrap;gap:.7rem;margin-top:1.2rem}
 .score{display:flex;align-items:center;gap:1rem;margin:1rem 0}
@@ -312,7 +312,7 @@ export function home(name, rows, hasCalendar, login) {
 <a class="card ${a.submitted_at ? '' : 'todo'}" href="/a/${a.id}">
   <span class="grow">
     <span class="title bidi">${show(a.title)}</span><br>
-    <span class="chip">${show(a.subject)}</span>
+    <span class="chip">${show(a.subject)}</span>${!a.submitted_at && a.answers ? ' <span class="chip">נפתח שוב</span>' : ''}
     <span class="meta">${a.questions.length} שאלות · ${a.submitted_at ? `הוגש ${day(a.submitted_at)}` : `נוסף ${day(a.created_at)}`}</span>
   </span>
   ${!a.submitted_at ? '<span class="go">להתחיל ←</span>'
@@ -355,9 +355,9 @@ ${a.passage ? `<div class="passage bidi">${show(a.passage)}</div>` : ''}`
 const qtext = (q, i, tag, attrs = '') => `<${tag}${attrs} class="qt"><span class="n">${i + 1}.</span><span class="bidi">${show(q.q)}</span></${tag}>`
 
 // One photo answer: the chosen file is shrunk and saved on the server at once.
-const photoSlot = (a, i, { src, saved, busy, reload }) => `<div class="photo" data-url="/a/${a.id}/photo/${i}" data-busy="${busy}"${saved ? ' data-state="saved"' : ''}${reload ? ' data-reload' : ''}>
+const photoSlot = (a, i, { src, saved, busy, reload, status = saved ? 'התמונה נשמרה' : '' }) => `<div class="photo" data-url="/a/${a.id}/photo/${i}" data-busy="${busy}"${saved ? ' data-state="saved"' : ''}${reload ? ' data-reload' : ''}>
 <input type="file" id="p${i}" accept="image/*" class="noprint">
-<p class="status noprint" role="status">${saved ? 'התמונה נשמרה' : ''}</p>
+<p class="status noprint" role="status">${status}</p>
 <button type="button" class="ghost noprint" hidden>לנסות שוב</button>
 <img class="shot" alt="" ${src ? `src="/a/${a.id}/photo/${i}" onerror="this.hidden=true"` : 'hidden'}>
 </div>`
@@ -399,7 +399,7 @@ for (const slot of photoSlots) {
     status.textContent = text
     retry.hidden = state !== 'failed'
     // A saved retake may wait here for the reload, and takes no other photo.
-    inp.disabled = state === 'sending' || (state === 'saved' && 'reload' in slot.dataset)
+    inp.disabled = state === 'sending' || state === 'late' || (state === 'saved' && 'reload' in slot.dataset)
   }
   const upload = async () => {
     show('sending', slot.dataset.busy)
@@ -410,6 +410,8 @@ for (const slot of photoSlots) {
     } catch (e) {}
     // Only 204 is success: an expired session redirects to the login page, which answers 200.
     if (code !== 204 && code !== 409) return show('failed', 'התמונה לא נשמרה. אפשר לנסות שוב, ואם זה לא עוזר, לרענן את הדף.')
+    // Sent from another device meanwhile: a reload would drop the only copy on this page.
+    if (code === 409 && !('reload' in slot.dataset)) return show('late', 'שיעורי הבית כבר הוגשו והתמונה הזאת לא נשמרה. אפשר לרענן את הדף כדי לראות מה הוגש.')
     show('saved', 'התמונה נשמרה')
     if (code === 409 || 'reload' in slot.dataset) reloadWanted = true
     reloadWhenIdle()
@@ -439,17 +441,22 @@ for (const slot of photoSlots) {
 
 export function assignment(a, saved = []) {
   const question = (q, i) => {
+    // Set only on a reopened homework: what was sent before.
+    const old = a.answers?.[i]
     if (q.type === 'text') {
-      return `<div class="card q">${qtext(q, i, 'label', ` for="q${i}"`)}<textarea id="q${i}" name="q${i}" dir="auto" maxlength="5000"></textarea></div>`
+      return `<div class="card q">${qtext(q, i, 'label', ` for="q${i}"`)}<textarea id="q${i}" name="q${i}" dir="auto" maxlength="5000">${esc(old)}</textarea>${old ? `
+<div class="noprint" id="before${i}" hidden><p class="meta">מה שהוגש קודם:</p><p class="mine bidi">${show(old)}</p><button type="button" class="ghost">להשתמש בזה</button></div>` : ''}</div>`
     }
     if (q.type === 'photo') {
+      const stored = saved.includes(i), purged = !stored && !!old
       return `<div class="card q">${qtext(q, i, 'label', ` for="p${i}"`)}<p class="hint">פותרים במחברת, מצלמים ומעלים את התמונה</p>
-${photoSlot(a, i, { src: saved.includes(i), saved: saved.includes(i), busy: 'שולחים את התמונה…' })}</div>`
+${photoSlot(a, i, { src: stored, saved: stored || purged, busy: 'שולחים את התמונה…', status: purged ? 'התמונה כבר נשלחה. אפשר לצלם חדשה.' : undefined })}</div>`
     }
     const kind = q.type === 'single' ? 'radio' : 'checkbox'
+    const picked = new Set([].concat(old ?? []))
     return `<div class="card q"><fieldset>${qtext(q, i, 'legend')}
 ${q.type === 'multi' ? '<p class="hint">אפשר לסמן יותר מתשובה אחת</p>' : ''}
-${q.options.map((o, j) => `<label class="opt"><input type="${kind}" name="q${i}" value="${j}"><span class="bidi">${show(o)}</span></label>`).join('')}
+${q.options.map((o, j) => `<label class="opt"><input type="${kind}" name="q${i}" value="${j}"${picked.has(j) ? ' checked' : ''}><span class="bidi">${show(o)}</span></label>`).join('')}
 </fieldset></div>`
   }
   return page(a.title, `${header(a)}
@@ -465,8 +472,24 @@ const f = document.getElementById('f'), key = 'draft:${a.id}', total = ${a.quest
 const names = () => new Set([...new FormData(f)].filter(([, v]) => v.trim()).map(([k]) => k))
 try {
   for (const [k, v] of JSON.parse(localStorage.getItem(key) || '[]')) {
-    for (const el of f.querySelectorAll('[name="' + k + '"]')) {
-      if (el.type === 'radio' || el.type === 'checkbox') { if (el.value === v) el.checked = true } else el.value = v
+    const fields = [...f.querySelectorAll('[name="' + k + '"]')]
+    // A choice that was sent before stays: adding the draft's checks would mix the two.
+    const sentChoice = fields.some(el => el.defaultChecked)
+    for (const el of fields) {
+      if (el.type === 'radio' || el.type === 'checkbox') { if (!sentChoice && el.value === v) el.checked = true } else if (v) {
+        el.value = v
+        // Another text was sent before: show it too, so neither is lost without a word.
+        const box = document.getElementById('before' + k.slice(1))
+        if (box && el.defaultValue && v.replace(/\\r\\n?/g, '\\n').trim() !== el.defaultValue.replace(/\\r\\n?/g, '\\n').trim()) {
+          box.hidden = false
+          box.querySelector('button').addEventListener('click', () => {
+            if (!confirm('להחליף את מה שכתוב עכשיו במה שהוגש קודם?')) return
+            el.value = el.defaultValue
+            box.hidden = true
+            save()
+          })
+        }
+      }
     }
   }
 } catch (e) {}
@@ -478,6 +501,8 @@ f.addEventListener('submit', e => {
     e.preventDefault()
     return alert('יש תמונה שעוד לא נשמרה. כדאי לחכות רגע, או ללחוץ על "לנסות שוב".')
   }
+  // The draft holds what is sent, so the result page can tell whether it arrived.
+  try { save() } catch (e) {}
   const left = total - names().size - photoSlots.filter(s => s.dataset.state === 'saved').length
   const msg = (left ? 'נשארו ' + left + ' שאלות בלי תשובה. ' : '') + 'להגיש? אחרי ההגשה אי אפשר לשנות.'
   if (!confirm(msg)) return e.preventDefault()
@@ -488,7 +513,9 @@ f.addEventListener('submit', e => {
 
 const verdict = s => s === null ? ['mid', '⏳ ממתין לבדיקה'] : s === 1 ? ['ok', '✓ נכון'] : s === 0 ? ['bad', '✗ לא נכון'] : ['mid', '◐ נכון חלקית']
 
-export function result(a) {
+// posted: the answers of a send that found the homework already submitted.
+export function result(a, posted) {
+  const late = posted ? lateAnswers(a, posted) : ''
   const question = (q, i) => {
     const r = a.results[i], ans = a.answers[i]
     const [cls, label] = r.unreadable ? ['mid', '📷 צריך לצלם שוב'] : verdict(r.score)
@@ -523,9 +550,60 @@ ${r.score !== null && r.score < 1 ? `<p class="meta">תשובה לדוגמה:</p
   <div><strong>${a.score !== null ? 'הציון שלך' : retakeOnly ? 'צריך לצלם שוב' : 'התשובות בבדיקה'}</strong><br>
   <span class="meta">הוגש ${day(a.submitted_at)}${waiting && a.score !== null ? ` · ${waiting} שאלות עוד בבדיקה, הציון יתעדכן` : ''}${unreadable ? ' · הציון לא סופי · צריך לצלם שוב' : ''}</span></div>
 </div>
+<div class="card noprint" id="unsent"${posted ? '' : ' hidden'}>
+<p class="err" role="alert">שיעורי הבית כבר הוגשו, ומה שנכתב כאן לא נשלח. <span id="kept"></span> אפשר לבקש מהורה לפתוח את העבודה מחדש.</p>
+<div id="written">${late}</div>
+</div>
 ${a.questions.map(question).join('')}
 <div class="actions noprint"><button type="button" class="ghost" onclick="print()">🖨 הדפסה</button></div>
-<script>localStorage.removeItem('draft:${a.id}')${unreadable ? PHOTO_SCRIPT : ''}</script>`)
+<script>${draftScript(a, !!late)}${unreadable ? PHOTO_SCRIPT : ''}</script>`)
+}
+
+// JSON inside <script>: "</script>" in an answer must not end the script.
+const scriptJson = v => JSON.stringify(v).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
+
+// What a send that came too late held. The photos are not part of it.
+const lateAnswers = (a, posted) => a.questions.map((q, i) => {
+  if (q.type === 'photo') return ''
+  const text = q.type === 'text' ? show(posted[i]) : [].concat(posted[i] ?? []).map(j => show(q.options[j])).join(', ')
+  return text ? `<p class="meta">שאלה ${i + 1}</p><p class="mine bidi">${text}</p>` : ''
+}).join('')
+
+// The draft on this device is removed only when it holds nothing that was not sent. Otherwise it is
+// kept and shown.
+function draftScript(a, filled) {
+  const asked = {}, sent = []
+  a.questions.forEach((q, i) => {
+    if (q.type === 'photo') return
+    asked[`q${i}`] = [i + 1, q.options ? q.options.map(o => showPlain(o)) : null]
+    for (const v of [].concat(a.answers[i] ?? [])) sent.push([`q${i}`, String(v)])
+  })
+  return `
+{
+try {
+  const key = 'draft:${a.id}', asked = ${scriptJson(asked)}
+  const clean = pairs => pairs.filter(p => asked[p[0]] && typeof p[1] === 'string')
+    .map(p => [p[0], p[1].replace(/\\r\\n?/g, '\\n').trim()]).filter(p => p[1])
+  const same = pairs => JSON.stringify(pairs.map(p => JSON.stringify(p)).sort())
+  const draft = clean(JSON.parse(localStorage.getItem(key) || '[]'))
+  if (!draft.length || same(draft) === same(clean(${scriptJson(sent)}))) localStorage.removeItem(key)
+  else {
+    document.getElementById('unsent').hidden = false
+    document.getElementById('kept').textContent = 'הוא נשמר במכשיר הזה.'
+    const add = (cls, text) => document.getElementById('written').appendChild(Object.assign(document.createElement('p'), { className: cls, textContent: text }))
+    if (!${filled}) {
+      for (const name in asked) {
+        const number = asked[name][0], options = asked[name][1]
+        const values = draft.filter(p => p[0] === name).map(p => (options ? options[p[1]] : p[1]))
+        if (!values.length) continue
+        add('meta', 'שאלה ' + number)
+        add('mine bidi', values.join(', '))
+      }
+    }
+  }
+} catch (e) {}
+}
+`
 }
 
 // Returns one or more messages, each under Telegram's 4096-character limit.

@@ -428,3 +428,237 @@ test('without createImageBitmap or toBlob the photo is shrunk another way, and w
   assert.equal(offline.slot.dataset.state, 'failed')
   assert.match(offline.slot.parts['.status'].textContent, /התמונה לא נשמרה/)
 })
+
+// ---- written work is never lost
+
+// Stubs the grader and Telegram for one test, and counts what reaches them.
+async function stubbed(run) {
+  const realFetch = globalThis.fetch
+  const seen = { graded: 0, reports: 0 }
+  globalThis.fetch = async (url, { body }) => {
+    if (!url.startsWith('https://openrouter.ai/')) {
+      seen.reports++
+      return { ok: true }
+    }
+    seen.graded++
+    const { items } = JSON.parse(JSON.parse(body).messages[1].content[0].text)
+    return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify(items.map(({ i }) => ({ i, score: 1, feedback: 'ok' }))) } }] }) }
+  }
+  Object.assign(process.env, { OPENROUTER_API_KEY: 'fake-key', TELEGRAM_BOT_TOKEN: 'fake-token', TELEGRAM_CHAT_ID: '1' })
+  try {
+    await run(seen)
+  } finally {
+    globalThis.fetch = realFetch
+    for (const k of ['OPENROUTER_API_KEY', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID']) delete process.env[k]
+  }
+}
+
+const HOST = 'dana.example.com'
+const written = [{ type: 'text', q: 'q', answer: 'a' }, { type: 'multi', q: 'q', options: ['first', 'second', 'third'], correct: [0] }]
+const homework = async (questions = written) => (await tool('create_assignment', { kid: 'dana', title: 't', subject: 's', questions })).id
+const view = async (id, cookie) => (await call(`/a/${id}`, { host: HOST, headers: { cookie } })).text()
+const send = (id, cookie, data) => call(`/a/${id}`, { method: 'POST', host: HOST, headers: { cookie }, body: new URLSearchParams(data) })
+const draftOf = pairs => JSON.stringify(pairs)
+
+// Runs the result page's script against a fake localStorage and the few elements it touches.
+function runResult(html, { draft = null, storage } = {}) {
+  const node = (hidden = false) => ({ hidden, textContent: '', children: [], appendChild(c) { this.children.push(c) } })
+  const nodes = { unsent: node(html.includes('id="unsent" hidden')), kept: node(), written: node() }
+  const store = { draft }
+  const localStorage = storage ?? { getItem: () => store.draft, removeItem: () => { store.draft = null }, setItem() {} }
+  vm.runInNewContext(html.match(/<script>([\s\S]*)<\/script>/)[1], { document: { getElementById: id => nodes[id], createElement: () => ({}), querySelectorAll: () => [] }, localStorage })
+  return { draft: store.draft, shown: !nodes.unsent.hidden, kept: nodes.kept.textContent, filled: nodes.written.children.map(c => c.textContent) }
+}
+
+test('two devices: the second send is told, sees its text, and the draft stays', () => stubbed(async seen => {
+  const id = await homework()
+  const tablet = await login(HOST), phone = await login(HOST)
+  await view(id, tablet)
+  await view(id, phone)
+  assert.equal((await send(id, tablet, [['q0', 'from the tablet']])).status, 303)
+  const stored = await tool('get_assignment', { id })
+  const counts = { ...seen }
+
+  const long = 'a long answer from the phone\r\n'.repeat(20)
+  const second = await send(id, phone, [['q0', long], ['q1', '0'], ['q1', '2']])
+  assert.equal(second.status, 200)
+  const html = await second.text()
+  assert.ok(html.includes('שיעורי הבית כבר הוגשו'))
+  assert.ok(html.includes('a long answer from the phone'))
+  assert.ok(html.includes('<p class="mine bidi">first, third</p>'))
+  assert.deepEqual(await tool('get_assignment', { id }), stored)
+  assert.deepEqual(seen, counts)
+
+  const draft = draftOf([['q0', long.replaceAll('\r\n', '\n')], ['q1', '0'], ['q1', '2']])
+  // The server already listed it, so the script adds nothing.
+  assert.deepEqual(runResult(html, { draft }), { draft, shown: true, kept: 'הוא נשמר במכשיר הזה.', filled: [] })
+  // A reload, or a visit from the home page, fills it from the draft.
+  const later = await view(id, phone)
+  const again = runResult(later, { draft })
+  assert.deepEqual([again.draft, again.shown], [draft, true])
+  assert.deepEqual(again.filled, ['שאלה 1', long.replaceAll('\r\n', '\n').trim(), 'שאלה 2', 'first, third'])
+}))
+
+test('the draft is removed only when it holds nothing that was not sent', () => stubbed(async () => {
+  const id = await homework()
+  const cookie = await login(HOST)
+  await send(id, cookie, [['q0', '  one\r\ntwo '], ['q1', '2'], ['q1', '0']])
+  const html = await view(id, cookie)
+  for (const draft of [draftOf([['q1', '0'], ['q0', 'one\ntwo  '], ['q1', '2']]), draftOf([['q0', ' ']]), '[]', null]) {
+    assert.deepEqual(runResult(html, { draft }), { draft: null, shown: false, kept: '', filled: [] }, draft)
+  }
+  for (const draft of [draftOf([['q0', 'one\ntwo']]), draftOf([['q0', 'one\ntwo'], ['q1', '0'], ['q1', '1']]), '{broken']) {
+    assert.equal(runResult(html, { draft }).draft, draft)
+  }
+  const fail = () => { throw new Error('blocked') }
+  assert.equal(runResult(html, { storage: { getItem: fail, removeItem: fail } }).shown, false)
+}))
+
+test('an unusable localStorage does not stop a retake', async () => {
+  const fail = () => { throw new Error('blocked') }
+  for (const localStorage of [{ getItem: fail, removeItem: fail }, { getItem: () => '{broken', removeItem() {} }]) {
+    const { slot, parts } = runPage(retakePage(1), { answer: () => ({ status: 204 }), globals: { localStorage } })
+    await parts.input.on.change()
+    assert.equal(slot.dataset.state, 'saved')
+  }
+})
+
+test('the same send twice is a redirect, and of two at once one is stored and the other told', () => stubbed(async () => {
+  const cookie = await login(HOST)
+  const id = await homework()
+  const same = [['q0', 'one\r\ntwo'], ['q1', '1']]
+  assert.equal((await send(id, cookie, same)).status, 303)
+  assert.equal((await send(id, cookie, same)).status, 303)
+
+  const other = await homework()
+  // Headers now, bodies later: both requests have read the unsubmitted row before either is sent.
+  const bodies = ['q0=first', 'q0=second'].map(body => {
+    let req
+    const status = new Promise((resolve, reject) => {
+      req = http.request({ port: server.address().port, path: `/a/${other}`, method: 'POST', headers: { host: HOST, cookie, 'content-type': 'application/x-www-form-urlencoded', 'content-length': body.length } }, res => resolve(res.resume().statusCode))
+      req.on('error', reject).flushHeaders()
+    })
+    return { status, end: () => req.end(body) }
+  })
+  await new Promise(r => setTimeout(r, 100))
+  for (const b of bodies) b.end()
+  assert.deepEqual((await Promise.all(bodies.map(b => b.status))).sort(), [200, 303])
+}))
+
+test('an empty send over a full one shows the message only', () => stubbed(async () => {
+  const id = await homework()
+  const cookie = await login(HOST)
+  await send(id, cookie, [['q0', 'full']])
+  const res = await send(id, cookie, [])
+  assert.equal(res.status, 200)
+  const html = await res.text()
+  assert.ok(html.includes('id="unsent">') && html.includes('<div id="written"></div>'))
+  assert.deepEqual((await tool('get_assignment', { id })).untrusted_child_text.answers, ['full', []])
+}))
+
+test('"</script>" in an answer or a draft does not break the page', () => stubbed(async () => {
+  const id = await homework()
+  const cookie = await login(HOST)
+  const nasty = '</script><script>alert(1)</script> \u2028\u2029'
+  await send(id, cookie, [['q0', nasty]])
+  const html = await view(id, cookie)
+  assert.equal(html.split('</script>').length, 2)
+  assert.equal(runResult(html, { draft: draftOf([['q0', nasty]]) }).draft, null)
+  assert.equal(runResult(html, { draft: draftOf([['q0', `${nasty} more`]]) }).shown, true)
+}))
+
+test('a 5000-character answer with many newlines is sent whole and its draft removed', () => stubbed(async () => {
+  const id = await homework()
+  const cookie = await login(HOST)
+  const typed = 'abcd\n'.repeat(1000).slice(0, 4999) + 'z'
+  await send(id, cookie, [['q0', typed.replaceAll('\n', '\r\n')]])
+  assert.equal((await tool('get_assignment', { id })).untrusted_child_text.answers[0], typed)
+  assert.equal(runResult(await view(id, cookie), { draft: draftOf([['q0', typed]]) }).draft, null)
+}))
+
+// Runs the assignment page's script over the fields the page holds.
+function runForm(html, { draft = [], confirmed = true } = {}) {
+  const text = s => s.replace(/&(amp|lt|gt|quot|#39);/g, (_, e) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" })[e])
+  const fields = [
+    ...[...html.matchAll(/<textarea id="q\d+" name="(q\d+)"[^>]*>([\s\S]*?)<\/textarea>/g)].map(([, name, v]) => ({ name, type: 'textarea', value: text(v), defaultValue: text(v) })),
+    ...[...html.matchAll(/<input type="(radio|checkbox)" name="(q\d+)" value="(\d+)"( checked)?>/g)].map(([, type, name, value, on]) => ({ type, name, value, checked: !!on, defaultChecked: !!on })),
+  ]
+  const element = (extra = {}) => ({ dataset: {}, on: {}, addEventListener(type, fn) { this.on[type] = fn }, ...extra })
+  const boxes = Object.fromEntries([...html.matchAll(/id="(before\d+)" hidden/g)].map(([, id]) => {
+    const button = element()
+    return [id, { hidden: true, button, querySelector: () => button }]
+  }))
+  const slots = [...html.matchAll(/<div class="photo"[^>]*?( data-state="saved")?>/g)].map(([, saved]) => element({ dataset: saved ? { state: 'saved' } : {}, querySelector: () => element() }))
+  const form = element({ querySelectorAll: selector => fields.filter(f => selector === `[name="${f.name}"]`) })
+  const seen = { confirms: [], stored: null }
+  vm.runInNewContext(html.match(/<script>([\s\S]*)<\/script>/)[1], {
+    document: { getElementById: id => (id === 'f' ? form : boxes[id] ?? element()), querySelectorAll: () => slots },
+    localStorage: { getItem: () => draftOf(draft), setItem: (_, v) => { seen.stored = JSON.parse(v) } },
+    FormData: class { *[Symbol.iterator]() { for (const f of fields) if (f.type === 'textarea' || f.checked) yield [f.name, f.value] } },
+    confirm: m => { seen.confirms.push(m); return confirmed },
+  })
+  const submit = () => {
+    let blocked = false
+    form.on.submit({ preventDefault: () => { blocked = true } })
+    return !blocked
+  }
+  const values = name => fields.filter(f => f.name === name && (f.type === 'textarea' || f.checked)).map(f => f.value)
+  return { fields, boxes, seen, submit, values }
+}
+
+test('sending with blanks asks once with their number, saves the draft first, and cancel sends nothing', async () => {
+  const id = await homework([...written, photoQuestion])
+  const cookie = await login(HOST)
+  const blank = await view(id, cookie)
+  const count = (html, draft) => {
+    const page = runForm(html, { draft, confirmed: false })
+    assert.equal(page.submit(), false)
+    assert.equal(page.seen.confirms.length, 1)
+    assert.ok(page.seen.stored)
+    return page.seen.confirms[0].match(/נשארו (\d+)/)?.[1]
+  }
+  assert.equal(count(blank), '3')
+  assert.equal(count(blank, [['q0', 'x']]), '2')
+  await upload(`/a/${id}/photo/2`, cookie)
+  const withPhoto = await view(id, cookie)
+  assert.equal(count(withPhoto), '2')
+  assert.equal(count(withPhoto, [['q0', 'x'], ['q1', '1']]), undefined)
+})
+
+test('a photo chosen after another device sent says so, without a reload, and does not block sending', async () => {
+  const id = await photoHomework()
+  const cookie = await login(HOST)
+  const { slot, parts, seen, submit } = runPage(await view(id, cookie), { answer: () => ({ status: 409 }) })
+  await parts.input.on.change()
+  assert.deepEqual([slot.dataset.state, seen.reloads, parts.input.disabled, parts.button.hidden, parts.img.hidden], ['late', 0, true, true, false])
+  assert.match(parts['.status'].textContent, /התמונה הזאת לא נשמרה/)
+  assert.equal(submit(), true)
+})
+
+// Sends, then reopens: the page holds what was sent.
+async function reopenedPage(cookie) {
+  const id = await homework()
+  await send(id, cookie, [['q0', 'sent text'], ['q1', '0']])
+  await tool('reopen_assignment', { id })
+  return view(id, cookie)
+}
+
+test('on a reopened page a different draft wins the field, with the sent text one tap away', () => stubbed(async () => {
+  const html = await reopenedPage(await login(HOST))
+  const draft = [['q0', 'typed on the phone'], ['q1', '2']]
+  const refused = runForm(html, { draft, confirmed: false })
+  assert.deepEqual([refused.values('q0'), refused.values('q1'), refused.boxes.before0.hidden], [['typed on the phone'], ['0'], false])
+  refused.boxes.before0.button.on.click()
+  assert.deepEqual(refused.values('q0'), ['typed on the phone'])
+
+  const page = runForm(html, { draft })
+  page.boxes.before0.button.on.click()
+  assert.deepEqual([page.values('q0'), page.boxes.before0.hidden], [['sent text'], true])
+  assert.deepEqual(page.seen.stored, [['q0', 'sent text'], ['q1', '0']])
+
+  for (const same of [[], [['q0', '']], [['q0', 'sent text\r\n']]]) {
+    const kept = runForm(html, { draft: same })
+    assert.equal(kept.values('q0')[0].trim(), 'sent text')
+    assert.equal(kept.boxes.before0.hidden, true)
+  }
+}))

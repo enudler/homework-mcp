@@ -71,7 +71,7 @@ test('the history is the 20 newest and the total', async () => {
   const { list, ids, total } = await history({ kid: 'dana' })
   assert.deepEqual(ids, all.slice(0, 20))
   assert.equal(total, 25)
-  assert.deepEqual(Object.keys(list[0]), ['id', 'title', 'subject', 'questions', 'url', 'created', 'submitted', 'score', 'waiting'])
+  assert.deepEqual(Object.keys(list[0]), ['id', 'title', 'subject', 'questions', 'url', 'created', 'submitted', 'score', 'waiting', 'reopened'])
   assert.deepEqual(await history({ kid: 'noam' }), { list: [], ids: [], total: 0 })
 })
 
