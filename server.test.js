@@ -142,7 +142,7 @@ test('an assignment with answers waiting for a grade says so and stays out of th
     await submit(id, Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`q${i}`, i ? 'x' : '0'])))
     await check(id, 100, 9, null)
     assert.ok((await page(`/a/${id}`)).includes('9 שאלות עוד בבדיקה'))
-    assert.ok((await page('/')).includes('>100<'))
+    assert.ok((await page('/')).includes('>100<br><small>לא סופי</small><'))
     const message = sent.find(m => m.includes('ציון: 100'))
     assert.ok(message.includes('זמני, 9 שאלות עוד לא נבדקו'))
 
@@ -157,7 +157,8 @@ test('an assignment with answers waiting for a grade says so and stays out of th
     t.mock.method(Date, 'now', () => now)
     const retry = async (from, to) => {
       grades = Array.from({ length: to - from + 1 }, (_, i) => ({ i: from + i, score: 0, feedback: 'ok' }))
-      now += 3 * 60_000
+      // The second automatic round waits 10 minutes.
+      now += 11 * 60_000
       await page(`/a/${id}`)
     }
     await retry(1, 4)
@@ -582,7 +583,11 @@ test('a 5000-character answer with many newlines is sent whole and its draft rem
 function runForm(html, { draft = [], confirmed = true } = {}) {
   const text = s => s.replace(/&(amp|lt|gt|quot|#39);/g, (_, e) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" })[e])
   const fields = [
-    ...[...html.matchAll(/<textarea id="q\d+" name="(q\d+)"[^>]*>([\s\S]*?)<\/textarea>/g)].map(([, name, v]) => ({ name, type: 'textarea', value: text(v), defaultValue: text(v) })),
+    ...[...html.matchAll(/<textarea id="q\d+" name="(q\d+)"[^>]*>([\s\S]*?)<\/textarea>/g)].map(([, name, v]) => ({
+      name, type: 'textarea', value: text(v), defaultValue: text(v),
+      // The print copy beside the box.
+      nextElementSibling: { textContent: '' }, parentNode: { classList: { toggle() {} } },
+    })),
     ...[...html.matchAll(/<input type="(radio|checkbox)" name="(q\d+)" value="(\d+)"( checked)?>/g)].map(([, type, name, value, on]) => ({ type, name, value, checked: !!on, defaultChecked: !!on })),
   ]
   const element = (extra = {}) => ({ dataset: {}, on: {}, addEventListener(type, fn) { this.on[type] = fn }, ...extra })
@@ -657,6 +662,7 @@ test('on a reopened page a different draft wins the field, with the sent text on
   const page = runForm(html, { draft })
   page.boxes.before0.button.on.click()
   assert.deepEqual([page.values('q0'), page.boxes.before0.hidden], [['sent text'], true])
+  assert.equal(page.fields[0].nextElementSibling.textContent, 'sent text')
   assert.deepEqual(page.seen.stored, [['q0', 'sent text'], ['q1', '0'], ['_sent', '["sent text",[0]]']])
 
   for (const same of [[], [['q0', '']], [['q0', 'sent text\r\n']]]) {

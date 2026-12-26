@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import vm from 'node:vm'
 import { assignment, result, home, telegramText } from './views.js'
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
@@ -300,6 +301,85 @@ test('an unreadable photo shows arithmetic in its question and feedback in the r
   assert.ok(lines.includes('📷 שאלה 1 · צריך לצלם שוב'))
   assert.ok(lines.includes(`פתרו: ${iso('12 - 5 = ?')}`))
   assert.ok(lines.includes(`💬 לא רואים את ${iso('20 - 8')}, צלמו שוב`))
+})
+
+test('a score with answers still waiting is marked not final, a final one is not', () => {
+  const partial = make({ submitted_at: 1, score: 0, results: [{ score: null }] })
+  const row = home('Dana', [partial], false, null)
+  assert.ok(row.includes('<span class="badge mid">0<br><small>לא סופי</small></span>'))
+  const page = result(partial)
+  assert.ok(page.includes('<span class="num mid">0</span>'))
+  assert.ok(page.includes('<strong>ציון זמני · לא סופי</strong>'))
+
+  const final = make({ submitted_at: 1, score: 0, results: [{ score: 0 }] })
+  assert.ok(home('Dana', [final], false, null).includes('<span class="badge bad">0</span>'))
+  assert.ok(result(final).includes('<span class="num bad">0</span>'))
+  assert.ok(!result(final).includes('לא סופי'))
+
+  assert.ok(home('Dana', [make({ submitted_at: 1, score: null, results: [{ score: null }] })], false, null).includes('>בבדיקה<'))
+  assert.ok(home('Dana', [make({ submitted_at: 1, score: 100, results: [{ score: null, unreadable: true }] })], false, null).includes('>צריך לצלם שוב<'))
+})
+
+const passage = text => assignment(make({ passage: text })).match(/<div class="passage[\s\S]*?(?=\n<form)/)[0]
+const shape = html => [...html.matchAll(/<tr>(.*?)<\/tr>/g)].map(([, row]) => [...row.matchAll(/<t[hd] /g)].length)
+
+test('a table in a passage keeps its columns', () => {
+  for (const text of [
+    'name\tage\tcity\ndana\t9\thaifa', '| name | age | city |\n| dana | 9 | haifa |', 'name | age | city\ndana | 9 | haifa',
+    'name    age   city\ndana    9     haifa', '\tage\tcity\ndana\t9\thaifa',
+  ]) {
+    const html = passage(`before\n${text}\nafter`)
+    assert.deepEqual(shape(html), [3, 3], text)
+    assert.ok(html.includes('<div class="scroll"><table dir="auto">'))
+    assert.ok(html.includes('<div class="bidi">before</div>') && html.includes('<div class="bidi">after</div>'))
+    assert.ok(!html.includes('passage bidi'))
+  }
+  const marked = passage('| name | age |\n|---|:--:|\n| dana | 9 |')
+  assert.deepEqual(shape(marked), [2, 2])
+  assert.ok(marked.includes('<th class="bidi">name</th>') && !marked.includes('---'))
+  assert.ok(passage('a  <b>\nc  2 + 3').includes(`<td class="bidi">&lt;b&gt;</td></tr><tr><td class="bidi">c</td><td class="bidi">${bdi('2 + 3')}</td>`))
+  assert.deepEqual(shape(result(make({ passage: 'a  b\nc  d' }))), [2, 2])
+})
+
+test('prose is not mistaken for a table', () => {
+  for (const text of [
+    'First.  Second.\nThird!  Fourth?  Fifth.', 'He said "go."  Then left.\nNote:  this.  Too.', '|x|\n|y|', '\tAn indented line.\n\tAnother one.',
+    'only  one line', 'a  b\nplain', '',
+  ]) {
+    assert.ok(!passage(`${text}.`).includes('<table'), text)
+  }
+})
+
+test('a typed answer is copied in full for printing, also from a draft', () => {
+  const html = assignment(make())
+  assert.ok(html.includes('</textarea><div class="print-answer bidi"></div>'))
+  assert.match(html, /@media print\{[\s\S]*\.typed textarea\{display:none\}/)
+  const run = draft => {
+    const on = {}, classes = new Set(), copy = { textContent: '' }
+    const box = {
+      name: 'q0', value: '', nextElementSibling: copy, addEventListener: (type, fn) => { on[type] = fn },
+      parentNode: { classList: { toggle: (c, yes) => (yes ? classes.add(c) : classes.delete(c)) } },
+    }
+    const element = { addEventListener() {}, querySelectorAll: s => (s === 'textarea' || s === '[name="q0"]' ? [box] : []) }
+    vm.runInNewContext(html.match(/<script>([\s\S]*)<\/script>/)[1], {
+      document: { getElementById: () => element, querySelectorAll: () => [] },
+      localStorage: { getItem: () => JSON.stringify(draft), setItem() {} },
+    })
+    return { box, copy, classes, on }
+  }
+  const long = 'א '.repeat(2500)
+  const restored = run([['q0', long]])
+  assert.equal(restored.copy.textContent, long)
+  assert.ok(restored.classes.has('typed'))
+
+  const empty = run([])
+  assert.ok(!empty.classes.has('typed'))
+  empty.box.value = long
+  empty.on.input()
+  assert.deepEqual([empty.copy.textContent, empty.classes.has('typed')], [long, true])
+  empty.box.value = ''
+  empty.on.input()
+  assert.ok(!empty.classes.has('typed'))
 })
 
 test('a reopened homework is filled in, escaped, with the sent text isolated only outside the textarea', () => {

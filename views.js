@@ -211,6 +211,8 @@ h2{font-size:1.05rem;color:var(--soft);margin:2rem 0 .6rem;font-weight:600}
 p{margin:.4rem 0}
 a{color:inherit}
 .bidi{unicode-bidi:plaintext;text-align:start;white-space:pre-line}
+/* A long blank or link wraps instead of making the page wider than a phone. */
+body{overflow-wrap:anywhere}
 .top{display:flex;align-items:center;justify-content:space-between;gap:.75rem;padding:.75rem 0 1rem}
 .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:1rem 1.1rem;margin:.7rem 0}
 a.card{display:flex;align-items:center;gap:.9rem;text-decoration:none}
@@ -233,25 +235,32 @@ input[type=password],textarea{font:inherit;font-size:1rem;width:100%;padding:.7r
 textarea{min-height:6.5rem;resize:vertical}
 .q{break-inside:avoid}
 .q legend,.q .qt{font-weight:650;padding:0;margin-bottom:.6rem;display:flex;gap:.5rem;width:100%}
+.q legend{max-width:100%}
 .q .n{flex:none;color:var(--accent)}
 .q .qt .bidi{flex:1;min-width:0}
 fieldset{border:0;margin:0;padding:0;min-width:0}
 .opt{display:flex;align-items:center;gap:.7rem;border:1.5px solid var(--line);border-radius:12px;padding:.55rem .8rem;margin:.45rem 0;min-height:48px;cursor:pointer}
 .opt:has(input:checked){border-color:var(--accent);background:var(--accent-soft)}
 .opt input{flex:none;width:1.25rem;height:1.25rem;accent-color:var(--accent)}
-.opt span{flex:1}
+.opt span{flex:1;min-width:0}
 .opt.right{border-color:var(--ok);background:var(--ok-soft)}
 .opt.wrong{border-color:var(--bad);background:var(--bad-soft)}
 .hint{color:var(--soft);font-size:.85rem;margin:-.3rem 0 .5rem}
 .slot{display:flex;gap:.6rem;padding:.25rem 0}.slot .meta{flex:none;width:6.2rem}
+.slot .bidi,.score>div{min-width:0}
 .shot{display:block;max-width:100%;border-radius:12px;margin:.6rem 0}
 .shot[hidden]{display:none}
 .photo .status{font-weight:600}
 .photo[data-state=failed] .status,.photo[data-state=late] .status{color:var(--bad)}
 .passage{background:#fffdf6;border:1px solid var(--line);border-radius:16px;padding:1rem 1.1rem;margin:.7rem 0}
+/* A table too wide for the screen scrolls by itself; its words are not broken apart to fit. */
+.scroll{overflow-x:auto;margin:.5rem 0}
+table{width:100%;border-collapse:collapse}
+th,td{border:1px solid var(--line);padding:.3rem .5rem;text-align:start;vertical-align:top;overflow-wrap:break-word}
+.print-answer{display:none}
 .actions{display:flex;flex-wrap:wrap;gap:.7rem;margin-top:1.2rem}
 .score{display:flex;align-items:center;gap:1rem;margin:1rem 0}
-.score .num{font-size:2.6rem;font-weight:800;line-height:1;border-radius:20px;padding:.9rem 1.2rem;font-variant-numeric:tabular-nums}
+.score .num{flex:none;font-size:2.6rem;font-weight:800;line-height:1;border-radius:20px;padding:.9rem 1.2rem;font-variant-numeric:tabular-nums}
 .verdict{font-weight:700;margin-bottom:.4rem}
 .verdict.ok,.verdict.mid,.verdict.bad{background:none}
 .mine{background:var(--bg);border-radius:10px;padding:.5rem .7rem;margin:.4rem 0}
@@ -271,6 +280,11 @@ fieldset{border:0;margin:0;padding:0;min-width:0}
   .opt{border:0;padding:0;min-height:0;margin:.2rem 0;background:none!important}
   textarea{border:1px solid #999;min-height:9rem}
   .name-line{display:block!important}
+  .scroll{overflow:visible}th,td{border-color:#999;overflow-wrap:anywhere}
+  /* A textarea prints at its box height and cuts long text, so a typed answer prints from a copy. */
+  .typed textarea{display:none}
+  .typed .print-answer{display:block;white-space:pre-wrap;border:1px solid #999;border-radius:12px;padding:.7rem .8rem}
+  .q.typed{break-inside:auto}
 }
 .school summary{cursor:pointer;font-weight:650;min-height:44px;display:flex;align-items:center}
 .school code{font:inherit;font-weight:700;font-size:1.15rem;user-select:all;-webkit-user-select:all}
@@ -285,6 +299,8 @@ const page = (title, body) => `<!doctype html>
 <body><main>${body}</main></body></html>`
 
 const tone = score => (score >= 85 ? 'ok' : score >= 60 ? 'mid' : 'bad')
+// A score that will still change: some answers have no grade yet.
+const provisional = a => a.score !== null && !!a.results?.some(r => r.score === null)
 
 export const login = (name, isNew, error) => page(`העבודות של ${name}`, `
 <div class="login">
@@ -331,7 +347,8 @@ export function home(name, rows, hasCalendar, login) {
   </span>
   ${!a.submitted_at ? '<span class="go">להתחיל ←</span>'
     : a.results?.some(r => r.unreadable) ? '<span class="badge mid">צריך לצלם שוב</span>'
-    : a.score === null ? '<span class="badge mid">בבדיקה</span>' : `<span class="badge ${tone(a.score)}">${a.score}</span>`}
+    : a.score === null ? '<span class="badge mid">בבדיקה</span>'
+    : provisional(a) ? `<span class="badge mid">${a.score}<br><small>לא סופי</small></span>` : `<span class="badge ${tone(a.score)}">${a.score}</span>`}
 </a>`
   return page(`העבודות של ${name}`, `
 <div class="top">
@@ -357,6 +374,61 @@ ${days.map((d, n) => {
 <div class="card">${items.length ? items.map(it => `<div class="slot"><span class="meta" dir="ltr">${it.time ? `${esc(it.time)}–${esc(it.end)}` : 'כל היום'}</span><span>${esc(it.icon)}</span><span class="bidi">${esc(it.title)}</span></div>`).join('') : '<span class="meta">אין כלום ביומן 🎈</span>'}</div>`
 }).join('')}`)
 
+// A passage is plain text, so a table in it is recognised by its shape: two or more lines in a row
+// with the same number of cells. Cells are separated by a tab, by "|", or by two or more spaces that
+// do not merely follow the end of a sentence.
+function cells(line) {
+  const t = line.trim()
+  let found
+  // Only spaces are trimmed here: a leading tab is an empty first cell.
+  if (line.includes('\t')) found = line.replace(/^ +| +$/g, '').split('\t')
+  else if (t.length > 1 && t.startsWith('|') && t.endsWith('|')) found = t.slice(1, -1).split('|')
+  else if (t.includes(' | ')) found = t.split(' | ')
+  else found = t.split(/(?<![.!?:…]["'”’״)]?|\s)[ \u00a0]{2,}/)
+  return t && found.length > 1 ? found.map(c => c.trim()) : null
+}
+
+// The Markdown line under a header row, "|---|:--:|".
+const isRule = line => line?.includes('|') && /^\s*\|?(\s*:?-+:?\s*\|)+(\s*:?-+:?)?\s*$/.test(line)
+
+function passageHtml(text) {
+  const lines = String(text).split(/\r\n|\r|\n/)
+  const out = []
+  let plain = [], tables = 0
+  const flush = () => {
+    if (plain.some(l => l.trim())) out.push(`<div class="bidi">${show(plain.join('\n'))}</div>`)
+    plain = []
+  }
+  for (let i = 0; i < lines.length;) {
+    const rows = []
+    let header = false, width, end = i
+    for (; end < lines.length; end++) {
+      if (rows.length === 1 && !header && isRule(lines[end])) {
+        header = true
+        continue
+      }
+      const row = cells(lines[end])
+      if (!row || (width && row.length !== width)) break
+      width = row.length
+      rows.push(row)
+    }
+    // Indented prose has an empty first column, which leaves one column of text: not a table.
+    const columns = rows.length > 1 ? rows[0].filter((_, c) => rows.some(r => r[c])).length : 0
+    if (columns < 2) {
+      plain.push(lines[i++])
+      continue
+    }
+    flush()
+    tables++
+    const tr = (row, tag) => `<tr>${row.map(c => `<${tag} class="bidi">${show(c)}</${tag}>`).join('')}</tr>`
+    out.push(`<div class="scroll"><table dir="auto">${rows.map((r, n) => tr(r, header && !n ? 'th' : 'td')).join('')}</table></div>`)
+    i = end
+  }
+  flush()
+  // Without a table the passage is one block of text, as it was.
+  return tables ? `<div class="passage">${out.join('')}</div>` : `<div class="passage bidi">${show(text)}</div>`
+}
+
 const header = a => `
 <div class="top noprint"><a href="/">→ לכל המשימות</a></div>
 <span class="chip">${show(a.subject)}</span>
@@ -364,7 +436,7 @@ const header = a => `
 <p class="name-line">שם: ____________________ &nbsp; תאריך: ____________</p>
 ${a.intro ? `<p class="bidi">${show(a.intro)}</p>` : ''}
 ${a.source_url ? `<p><a class="btn read" href="${esc(a.source_url)}" target="_blank" rel="noopener">📖 לקריאת הטקסט</a></p>` : ''}
-${a.passage ? `<div class="passage bidi">${show(a.passage)}</div>` : ''}`
+${a.passage ? passageHtml(a.passage) : ''}`
 
 const qtext = (q, i, tag, attrs = '') => `<${tag}${attrs} class="qt"><span class="n">${i + 1}.</span><span class="bidi">${show(q.q)}</span></${tag}>`
 
@@ -458,7 +530,7 @@ export function assignment(a, saved = []) {
     // Set only on a reopened homework: what was sent before.
     const old = a.answers?.[i]
     if (q.type === 'text') {
-      return `<div class="card q">${qtext(q, i, 'label', ` for="q${i}"`)}<textarea id="q${i}" name="q${i}" dir="auto" maxlength="5000">${esc(old)}</textarea>${old ? `
+      return `<div class="card q">${qtext(q, i, 'label', ` for="q${i}"`)}<textarea id="q${i}" name="q${i}" dir="auto" maxlength="5000">${esc(old)}</textarea><div class="print-answer bidi"></div>${old ? `
 <div class="noprint" id="before${i}" hidden><p class="meta">מה שהוגש קודם:</p><p class="mine bidi">${show(old)}</p><button type="button" class="ghost">להשתמש בזה</button></div>` : ''}</div>`
     }
     if (q.type === 'photo') {
@@ -486,6 +558,10 @@ const f = document.getElementById('f'), key = 'draft:${a.id}', total = ${a.quest
 const names = () => new Set([...new FormData(f)].filter(([, v]) => v.trim()).map(([k]) => k))
 // Set only on a reopened page: marks a draft with the sent version it was saved over.
 const mark = ${scriptJson(a.answers ? [['_sent', JSON.stringify(a.answers)]] : [])}
+function printCopy(box) {
+  box.nextElementSibling.textContent = box.value
+  box.parentNode.classList.toggle('typed', !!box.value.trim())
+}
 try {
   const draft = JSON.parse(localStorage.getItem(key) || '[]')
   // Saved on this reopened page: put it back exactly, unchecked options and erased text included.
@@ -511,6 +587,7 @@ try {
           box.querySelector('button').addEventListener('click', () => {
             if (!confirm('להחליף את מה שכתוב עכשיו במה שהוגש קודם?')) return
             el.value = el.defaultValue
+            printCopy(el)
             box.hidden = true
             save()
           })
@@ -519,6 +596,11 @@ try {
     }
   }
 } catch (e) {}
+// Each typed answer is copied next to its box, for printing.
+for (const box of f.querySelectorAll('textarea')) {
+  box.addEventListener('input', () => printCopy(box))
+  printCopy(box)
+}
 const save = () => localStorage.setItem(key, JSON.stringify([...new FormData(f), ...mark]))
 f.addEventListener('input', save)
 ${PHOTO_SCRIPT}
@@ -621,11 +703,12 @@ ${r.score !== null && r.score < 1 ? `<p class="meta">תשובה לדוגמה:</p
   const waiting = a.results.filter(gradable).length
   const unreadable = a.results.filter(r => r.unreadable).length
   const retakeOnly = unreadable && !waiting
+  const partial = provisional(a)
   const cards = a.questions.map(question).join('')
   return page(a.title, `${header(a)}
 <div class="score">
-  ${a.score === null ? `<span class="num mid">${retakeOnly ? '📷' : '⏳'}</span>` : `<span class="num ${tone(a.score)}">${a.score}</span>`}
-  <div><strong>${a.score !== null ? 'הציון שלך' : retakeOnly ? 'צריך לצלם שוב' : 'התשובות בבדיקה'}</strong><br>
+  ${a.score === null ? `<span class="num mid">${retakeOnly ? '📷' : '⏳'}</span>` : `<span class="num ${partial ? 'mid' : tone(a.score)}">${a.score}</span>`}
+  <div><strong>${partial ? 'ציון זמני · לא סופי' : a.score !== null ? 'הציון שלך' : retakeOnly ? 'צריך לצלם שוב' : 'התשובות בבדיקה'}</strong><br>
   <span class="meta">הוגש ${day(a.submitted_at)}${waiting && a.score !== null ? ` · ${waiting} שאלות עוד בבדיקה, הציון יתעדכן` : ''}${unreadable ? ' · הציון לא סופי · צריך לצלם שוב' : ''}</span></div>
 </div>
 <div class="card noprint" id="unsent"${posted ? '' : ' hidden'}>
