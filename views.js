@@ -4,12 +4,13 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 // left to right. A part of an expression is never isolated (that moves it to the wrong side of the
 // rest): when in doubt the text is left as it is. One pass over the text, no backtracking.
 const TOKEN = new RegExp([
-  '(?<num>\\d+(?:[.,]\\d+)*(?:[%₪]|°(?:[CF](?![A-Za-z]))?)?[¼-¾⅐-⅞]?|[¼-¾⅐-⅞])',
+  '(?<num>\\d+(?:[.,]\\d+)*(?:%|°(?:[CF](?![A-Za-z]))?)?[¼-¾⅐-⅞]?|[¼-¾⅐-⅞])',
   '(?<sup>[²³¹⁰ⁱ⁴-ⁿ]+)',
   '(?<times>[xX](?=\\d))',
   "(?<word>[\\p{L}\\p{M}]+(?:(?<=[A-Za-z])['′]+)?)",
   '(?<gap>[ \\t\\u00a0]+)',
   '(?<blank>_+|□)',
+  '(?<unit>₪)',
   '(?<root>[√∛∜])',
   '(?<open>[(\\[])',
   '(?<close>[)\\]])',
@@ -17,10 +18,11 @@ const TOKEN = new RegExp([
   '(?<other>[\\s\\S])',
 ].join('|'), 'gu')
 
-const MATH = new Set(['num', 'var', 'sup', 'blank', 'root', 'open', 'close', 'op'])
+const MATH = new Set(['num', 'var', 'sup', 'blank', 'root', 'open', 'close', 'op', 'unit'])
 const OPERAND = new Set(['num', 'var', 'blank'])
+const ends = t => t && (OPERAND.has(t.type) || t.type === 'close' || t.type === 'sup' || t.type === 'unit')
 // A lone number, or an unspaced date, time, fraction or range, stays as it is.
-const PLAIN = /^\d+(?:(?:[%₪]|°[CF]?)?[-–/.:,]\d+)*(?:[%₪]|°[CF]?)?$/
+const PLAIN = /^(?:₪\s?)?\d+(?:(?:%|\s?₪|°[CF]?)?[-–/.:,](?:₪\s?)?\d+)*(?:%|\s?₪|°[CF]?)?$/
 
 function tokenize(text) {
   const tokens = []
@@ -42,10 +44,11 @@ function tokenize(text) {
     if (tokens[i].type !== 'gap') last = tokens[i]
   }
   const glued = (a, b) => a && b && a.at + a.text.length === b.at
-  const ends = t => t && (OPERAND.has(t.type) || t.type === 'close' || t.type === 'sup')
   const starts = t => t && (OPERAND.has(t.type) || t.type === 'open' || t.type === 'root')
   for (const t of tokens) {
     const { prev, next, text: s } = t
+    // The bracket of a list label written against its number, "א)12", is not part of the run.
+    if (s === ')' && glued(prev, t) && /^\p{Script=Hebrew}$/u.test(prev.text)) t.type = 'prefix'
     // "?" is a blank next to an operator ("= ?"), and otherwise the sentence's question mark.
     if (s === '?') {
       const afterWord = glued(prev, t) && (prev.type === 'word' || prev.type === 'var')
@@ -118,6 +121,9 @@ function expression(text, tokens, from, to) {
       wanted = true
     } else if (t.type === 'close' || t.type === 'sup') {
       if (wanted || (t.type === 'sup' && !gluedAt(i))) return
+    } else if (t.type === 'unit') {
+      // The shekel sign stands before or after its number: "₪5", "5 ₪", "? ₪".
+      if (wanted && !OPERAND.has(bare[i + 1]?.type)) return
     } else {
       // Two operands in a row are one only as "2x" or "(x + 1)y". "2 1/2" is not handled.
       if (!wanted && !(t.type === 'var' && gluedAt(i) && (prev.type === 'num' || prev.type === 'close'))) return
@@ -136,6 +142,20 @@ function expression(text, tokens, from, to) {
   return PLAIN.test(text.slice(start, stop)) ? undefined : [start, stop]
 }
 
+// Where a spaced bracket opens a remark after a complete expression: an unmatched one, "12 - 5
+// (בלי מחשבון)", or the points after an equation, "8 - 3 = ? (2)".
+function remarks(tokens, from, to) {
+  const open = []
+  for (let i = from; i <= to; i++) {
+    if (tokens[i].type === 'open') open.push(i)
+    else if (tokens[i].type === 'close') open.pop()
+  }
+  const points = to - 2
+  if (tokens[points]?.type === 'open' && tokens[to - 1].type === 'num' && tokens[to].type === 'close'
+    && tokens.slice(from, points).some(t => t.text === '=')) open.push(points)
+  return open.filter(i => i > from && tokens[i - 1].type === 'gap' && (ends(tokens[i].prev) || tokens[i].prev.text === '='))
+}
+
 function expressions(text) {
   const tokens = tokenize(text), found = []
   for (let i = 0; i < tokens.length; i++) {
@@ -145,8 +165,14 @@ function expressions(text) {
     for (let j = i + 1; j < tokens.length && (MATH.has(tokens[j].type) || tokens[j].type === 'gap'); j++) {
       if (tokens[j].type !== 'gap') to = j
     }
-    const range = !joined(tokens, i, to) && expression(text, tokens, i, to)
-    if (range) found.push(range)
+    // A run ends before a remark, and the next one starts at its bracket.
+    let from = i
+    for (const next of [...remarks(tokens, i, to), to + 2]) {
+      const end = next > to ? to : next - 2
+      const range = !joined(tokens, from, end) && expression(text, tokens, from, end)
+      if (range) found.push(range)
+      from = next
+    }
     i = to
   }
   return found
