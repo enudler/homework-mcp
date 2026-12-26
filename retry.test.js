@@ -64,7 +64,7 @@ const cookie = (await call('/login', form({ code: 'secret-code' }))).headers['se
 
 const text = { type: 'text', q: 'q', answer: 'a' }
 const create = async (questions = [text]) => (await tool('create_assignment', { kid: 'dana', title: 't', subject: 's', questions })).id
-const submit = (id, answers = { q0: 'x', q1: 'x', q2: 'x', q3: 'x', q4: 'x' }) => {
+const submit = (id, answers = Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`q${i}`, 'x']))) => {
   const f = form(answers)
   return call(`/a/${id}`, { ...f, headers: { ...f.headers, cookie } })
 }
@@ -193,14 +193,14 @@ for (const [name, fail] of Object.entries({
   'bad JSON': () => ({ ok: true, json: async () => ({ choices: [{ message: { content: 'not json' } }] }) }),
 })) {
   test(`only the group that failed with ${name} is sent again by sweep()`, async t => {
-    grader = items => (items[0].i === 4 ? fail() : undefined)
-    const id = await create(Array(5).fill(text))
+    grader = items => (items[0].i === 8 ? fail() : undefined)
+    const id = await create(Array(9).fill(text))
     await submit(id)
     grader = () => {}
     requests = []
     await after(t, 3 * MIN)
-    assert.deepEqual(requests, [[4]])
-    assert.deepEqual((await get(id)).scores, [1, 1, 1, 1, 1])
+    assert.deepEqual(requests, [[8]])
+    assert.deepEqual((await get(id)).scores, Array(9).fill(1))
   })
 }
 
@@ -380,3 +380,134 @@ test('a deleted assignment drops its report, and without Telegram nothing is que
     process.env.TELEGRAM_BOT_TOKEN = token
   }
 })
+
+const reopen = id => tool('reopen_assignment', { id })
+const counts = () => rows('SELECT n FROM grading_retries').map(x => x.n)
+const busy = async id => assert.match((await call('/mcp', {
+  host: 'homework:3000', method: 'POST', headers: { authorization: `Bearer ${'t'.repeat(32)}` },
+  body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'reopen_assignment', arguments: { id } } }),
+})).text, /being graded right now/)
+
+test('a reopen clears the retry count and the queued report, and the resend starts both afresh', async t => {
+  grader = down
+  telegram = down
+  const id = await create()
+  await submit(id)
+  await settle()
+  await after(t, 3 * MIN)
+  assert.deepEqual([counts(), queued().length], [[1], 1])
+  await reopen(id)
+  assert.deepEqual([counts(), queued()], [[], []])
+  requests = []
+  sent = []
+  telegram = () => {}
+  await after(t, HOUR)
+  assert.deepEqual([requests, sent], [[], []], 'nothing happens while it is open')
+  await submit(id)
+  assert.deepEqual(counts(), [0])
+  grader = () => {}
+  await after(t, 3 * MIN)
+  assert.equal(reports().length, 2, 'the partial report of the resend, then its final one')
+  await reopen(id)
+  sent = []
+  t.mock.timers.tick(MIN)
+  await submit(id)
+  await settle()
+  await after(t, HOUR)
+  assert.equal(reports().length, 1)
+  assert.equal(notified(id), 2)
+})
+
+test('a reopen is refused while a retry is under way, also between and after failed requests', async t => {
+  grader = down
+  const id = await create(Array(9).fill(text))
+  await submit(id)
+  const held = hold()
+  grader = held.answer
+  requests = []
+  t.mock.timers.tick(3 * MIN)
+  const done = sweep()
+  await until(() => held.release.length === 1)
+  await busy(id)
+  held.release[0](down())
+  await until(() => held.release.length === 2)
+  await busy(id)
+  // The failed answers are not retried beside the round that is still running.
+  t.mock.timers.tick(HOUR)
+  await open(id)
+  assert.equal(requests.length, 2)
+  held.release[1](down())
+  await done
+  assert.equal((await reopen(id)).reopened, true)
+})
+
+for (const [name, change] of Object.entries({ 'open again': 'NULL', 'sent again': 'submitted_at + 1' })) {
+  test(`a retry writes no grade onto a homework that is ${name}, and sends no further request`, async t => {
+    grader = down
+    const id = await create(Array(9).fill(text))
+    await submit(id)
+    await settle()
+    const held = hold()
+    grader = held.answer
+    requests = []
+    sent = []
+    t.mock.timers.tick(3 * MIN)
+    const done = sweep()
+    await until(() => held.release.length === 1)
+    // The tool refuses this during a round, so the row is changed directly.
+    old.prepare(`UPDATE assignments SET submitted_at = ${change} WHERE id = ?`).run(id)
+    held.release[0](reply([{ i: 0, score: 1 }]))
+    await done
+    assert.deepEqual(rows('SELECT results FROM assignments WHERE id = ?', id).map(x => JSON.parse(x.results)[0].score), [null])
+    assert.equal(requests.length, 1)
+    assert.deepEqual(sent, [])
+  })
+}
+
+for (const [name, outcome] of Object.entries({ arrives: () => ({ ok: true }), fails: down })) {
+  test(`a report that ${name} after a reopen and resend leaves the new report alone`, async t => {
+    const held = hold()
+    telegram = m => (m.startsWith('📝') && !held.release.length ? held.answer() : undefined)
+    const id = await create()
+    await submit(id, { q0: 'first' })
+    await until(() => held.release.length === 1)
+    await reopen(id)
+    t.mock.timers.tick(MIN)
+    await submit(id, { q0: 'second' })
+    held.release[0](outcome())
+    await settle()
+    assert.equal(reports().length, 2)
+    assert.match(reports()[1], /second/)
+    assert.equal(notified(id), 2)
+    assert.deepEqual(queued(), [])
+  })
+}
+
+test('a report that arrives after a reopen does not mark the open homework as reported', async t => {
+  const held = hold()
+  telegram = held.answer
+  const id = await create()
+  await submit(id)
+  await until(() => held.release.length === 1)
+  await reopen(id)
+  held.release[0]({ ok: true })
+  await settle()
+  assert.equal(notified(id), 0)
+  assert.deepEqual(queued(), [])
+})
+
+const refused = errors => Object.assign(new AggregateError(errors), { code: 'ETIMEDOUT' })
+for (const [name, cause, again] of [
+  ['while connecting', { code: 'ETIMEDOUT', syscall: 'connect' }, true],
+  ['while connecting to every address', refused([{ code: 'ETIMEDOUT', syscall: 'connect' }, { code: 'ECONNREFUSED', syscall: 'connect' }]), true],
+  ['while reading', { code: 'ETIMEDOUT', syscall: 'read' }, false],
+]) {
+  test(`a send that timed out ${name} is ${again ? '' : 'not '}repeated`, async t => {
+    telegram = () => { throw new TypeError('fetch failed', { cause }) }
+    await submit(await create())
+    await settle()
+    telegram = () => {}
+    await after(t, MIN)
+    assert.equal(sent.length, again ? 2 : 1)
+  })
+}

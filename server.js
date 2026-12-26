@@ -169,9 +169,9 @@ async function gradeText(a, idxs) {
   return parseGrades(data.choices[0].message.content, idxs, photoIdxs)
 }
 
-// Long homework is graded in groups, so that each reply fits in max_tokens. Why 4: about 235 tokens
-// per answer were measured, so a full group stays near half the limit.
-const GROUP_SIZE = 4
+// Long homework is graded in groups, so that each reply fits in max_tokens. Why 8: 15 written answers
+// needed 1,630 to over 2,000 tokens with the real model, so 8 stay under the limit.
+const GROUP_SIZE = 8
 // Minutes to wait before each automatic round. Their number is the limit of rounds per homework in 24 hours.
 const RETRY_GAPS_MIN = [2, 10, 30, 90, 240, 480]
 
@@ -210,10 +210,18 @@ async function grade(a, only) {
   if (!a.results) db.prepare('UPDATE assignments SET results = ? WHERE id = ? AND results IS NULL').run(JSON.stringify(results), a.id)
   const key = i => `${a.id}:${i}`
   const open = results.flatMap((r, i) => (gradable(r) && (only?.includes(i) ?? true) && !inFlight.has(key(i)) ? [i] : []))
+  const held = new Set(open)
   for (const i of open) inFlight.add(key(i))
-  // Re-read, merge and write with no await in between. Nothing to do for a deleted assignment.
-  const save = (grades = []) => {
+  // Only once: a released answer, such as a retaken photo, may since be held by another call.
+  const release = i => { if (held.delete(i)) inFlight.delete(key(i)) }
+  // The row, unless it was deleted, or reopened or sent again since the send this round grades.
+  const current = () => {
     const row = parse(db.prepare('SELECT * FROM assignments WHERE id = ?').get(a.id))
+    return row?.submitted_at === a.submitted_at ? row : undefined
+  }
+  // Re-read, merge and write with no await in between. Nothing to do when current() has no row.
+  const save = (grades = []) => {
+    const row = current()
     if (!row) return
     // A question the parent corrected while the grader was answering keeps the correction.
     for (const [i, g] of grades) if (!row.results[i].correction) row.results[i] = g
@@ -221,19 +229,21 @@ async function grade(a, only) {
     db.prepare('UPDATE assignments SET results = ?, score = ? WHERE id = ?').run(JSON.stringify(row.results), score, a.id)
     return { row: { ...row, score }, pending }
   }
-  const groups = Array.from({ length: Math.ceil(open.length / GROUP_SIZE) }, (_, n) => open.slice(n * GROUP_SIZE, (n + 1) * GROUP_SIZE))
   const errors = []
-  // In parallel: the whole round takes no longer than one request and ends before the next retry may start.
-  await Promise.all(groups.map(async idxs => {
+  // One after the other, each saved when it arrives. An answer that got no grade stays in flight until
+  // the round ends, so that no retry starts beside it.
+  for (let n = 0; n < open.length && current(); n += GROUP_SIZE) {
+    const idxs = open.slice(n, n + GROUP_SIZE)
     try {
-      save(await gradeText(a, idxs))
+      const grades = await gradeText(a, idxs)
+      save(grades)
+      for (const i of grades.keys()) release(i)
     } catch (e) {
       console.error(`grading ${a.id} failed (${idxs.length} answers from question ${idxs[0] + 1}):`, e.message)
       errors.push(e.message)
-    } finally {
-      for (const i of idxs) inFlight.delete(key(i))
     }
-  }))
+  }
+  for (const i of open) release(i)
   if (errors.length) {
     const message = errors.find(m => m.includes(' 402')) ?? errors[0]
     alertParent(`⚠️ בדיקת התשובות של ${KIDS[a.kid]} נכשלה${message.includes(' 402') ? ': נגמר הקרדיט ב-OpenRouter' : ''}.\nהתשובות נשמרו וייבדקו שוב אוטומטית.\n${message.slice(0, 150)}`)
@@ -252,6 +262,10 @@ async function grade(a, only) {
 const telegramReady = () => !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID)
 // Errors that happen before anything reaches Telegram.
 const NOT_SENT = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT'])
+// ETIMEDOUT can also end a connection that carried the message, so it counts only while connecting.
+// For a host with several addresses the cause holds one error for each.
+const neverSent = cause => NOT_SENT.has(cause?.code)
+  || (cause?.code === 'ETIMEDOUT' && (cause.errors ?? [cause]).every(e => e.syscall === 'connect'))
 // Minutes to wait after each failed send; the failure after the last wait gives up.
 const SEND_GAPS_MIN = [1, 5, 30, 120]
 const MAX_SENDS = SEND_GAPS_MIN.length + 1
@@ -301,6 +315,8 @@ async function deliver(id) {
       // Marked before the send: after a crash in the middle it may have arrived, so it is not sent again.
       db.prepare('UPDATE reports SET state = ?, parts = ?, sending = 1 WHERE id = ?').run(state, JSON.stringify(parts), id)
       const outcome = await telegram(parts[part])
+      // Reopened or deleted meanwhile: its row is gone, and a row now there belongs to a later send.
+      if (db.prepare('SELECT submitted_at FROM assignments WHERE id = ?').get(id)?.submitted_at !== a.submitted_at) continue
       // Everything below names the state, so a newer report that replaced this one is left alone.
       if (outcome === 'sent' && part === parts.length - 1) {
         db.prepare('UPDATE assignments SET notified = ? WHERE id = ? AND notified < ?').run(state, id, state)
@@ -338,7 +354,7 @@ async function telegram(text) {
     return 'failed'
   } catch (e) {
     console.error('telegram', e.name, e.cause?.code ?? '')
-    return NOT_SENT.has(e.cause?.code) ? 'failed' : 'unknown'
+    return neverSent(e.cause) ? 'failed' : 'unknown'
   }
 }
 
@@ -533,8 +549,11 @@ const TOOLS = {
       if (!a.submitted_at) throw new Error('this homework was not submitted yet')
       // A late grade of an old answer would land on the reopened or re-sent homework.
       if ([...inFlight].some(k => k.startsWith(`${id}:`))) throw new Error('this homework is being graded right now, try again in a minute')
-      db.prepare('UPDATE assignments SET submitted_at = NULL, score = NULL, notified = 0 WHERE id = ?').run(id)
-      db.prepare('DELETE FROM grading_retries WHERE id = ?').run(id)
+      // The retry count and any report still queued belong to the send being undone.
+      transaction(() => {
+        db.prepare('UPDATE assignments SET submitted_at = NULL, score = NULL, notified = 0 WHERE id = ?').run(id)
+        for (const table of ['grading_retries', 'reports']) db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(id)
+      })
       const saved = new Set(savedPhotos(id))
       return {
         id, url: urlFor(a), reopened: true,
