@@ -109,6 +109,9 @@ function recordFail(kid, device) {
   const wait = n % 5 ? 0 : Math.min(FIRST_WAIT_MS * 2 ** (n / 5 - 1), MAX_WAIT_MS)
   db.prepare('INSERT OR REPLACE INTO login_fails (kid, device, n, last, until) VALUES (?, ?, ?, ?, ?)')
     .run(kid, device, n, now, wait ? now + wait : f.until)
+  // The first lock of an incident: n only grows until the count starts over. Not alertParent(), whose
+  // hourly limit is shared with the grading alerts.
+  if (n === 5) telegram(`🔒 כמה קודים שגויים בכניסה של ${KIDS[kid]} (${device ? 'ממכשיר שכבר נכנס בעבר' : 'ממכשיר לא מוכר'}).\nהכניסה משם מושהית, וההמתנה תגדל אם הניסיונות יימשכו.`)
   return wait
 }
 

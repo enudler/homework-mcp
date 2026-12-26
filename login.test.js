@@ -10,7 +10,7 @@ import { scryptSync, createHmac } from 'node:crypto'
 const dir = mkdtempSync(join(tmpdir(), 'homework-login-'))
 const DB_PATH = join(dir, 'test.db')
 // A different kid per test, so that no count carries over.
-const KIDS = ['old', 'schedule', 'day', 'quiet', 'restart', 'reset', 'known', 'upgrade', 'forged', 'other', 'success', 'elsewhere']
+const KIDS = ['old', 'schedule', 'day', 'quiet', 'restart', 'reset', 'known', 'upgrade', 'forged', 'other', 'success', 'elsewhere', 'once', 'both', 'down']
 const SECRET = 's'.repeat(32)
 Object.assign(process.env, { SECRET, MCP_TOKEN: 't'.repeat(32), KIDS: KIDS.map(k => `${k}:${k}`).join(','), BASE_DOMAIN: 'example.com', DB_PATH })
 for (const k of ['OPENROUTER_API_KEY', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID', 'CALENDAR_URL']) delete process.env[k]
@@ -82,6 +82,19 @@ const count = (kid, device) => {
 }
 const idOf = d => d.slice(2).split('.')[0]
 
+// Stands in for Telegram and keeps what would have been sent.
+const telegram = (t, reply = async () => ({ ok: true })) => {
+  const sent = [], real = globalThis.fetch
+  t.mock.method(globalThis, 'fetch', (url, options) => {
+    if (!url.startsWith('https://api.telegram.org/')) return real(url, options)
+    sent.push(JSON.parse(options.body).text)
+    return reply()
+  })
+  Object.assign(process.env, { TELEGRAM_BOT_TOKEN: 'fake-token', TELEGRAM_CHAT_ID: '1' })
+  t.after(() => { delete process.env.TELEGRAM_BOT_TOKEN; delete process.env.TELEGRAM_CHAT_ID })
+  return sent
+}
+
 const MIN = 60_000, HOUR = 60 * MIN
 const clock = t => {
   const time = { now: Date.now() }
@@ -117,6 +130,7 @@ test('the wait doubles after every five wrong codes, up to four hours', async t 
 
 test('a day of non-stop guessing gets fewer than 100 codes checked', async t => {
   const time = clock(t)
+  const sent = telegram(t)
   await login('day', 'right-code')
   const seen = { 401: 0, 429: 0 }
   for (let i = 0; i < 24 * 120; i++) {
@@ -124,6 +138,7 @@ test('a day of non-stop guessing gets fewer than 100 codes checked', async t => 
     time.now += 30_000
   }
   assert.deepEqual(seen, { 401: 55, 429: 24 * 120 - 55 })
+  assert.equal(sent.length, 1)
 })
 
 test('a day without a checked wrong code starts over, and refused requests do not delay it', async t => {
@@ -147,6 +162,7 @@ test('a day without a checked wrong code starts over, and refused requests do no
 
 test('a restart keeps the wait', async t => {
   const time = clock(t)
+  const sent = telegram(t)
   await login('restart', 'right-code')
   await fail('restart', 5)
   const restarted = listen((await import('./server.js?restart')).handler)
@@ -154,6 +170,7 @@ test('a restart keeps the wait', async t => {
   assert.equal(await status('restart', 'right-code', { server: restarted }), 429)
   time.now += 1
   assert.equal(await status('restart', 'right-code', { server: restarted }), 303)
+  assert.equal(sent.length, 1)
 })
 
 test('reset_code lets a new code be set at once', async t => {
@@ -237,4 +254,49 @@ test("success clears a marked device's count, not the strangers'", async t => {
   assert.equal(count('success', ''), 3)
   await signIn('success')
   assert.equal(count('success', ''), 3)
+})
+
+test('the parent hears once per incident, and again after a quiet day', async t => {
+  const time = clock(t)
+  const sent = telegram(t)
+  await signIn('once', 'right-code')
+  await fail('once', 4)
+  assert.equal(sent.length, 0)
+  await fail('once', 1)
+  assert.deepEqual(sent, ['🔒 כמה קודים שגויים בכניסה של once (ממכשיר לא מוכר).\nהכניסה משם מושהית, וההמתנה תגדל אם הניסיונות יימשכו.'])
+  time.now += 5 * MIN
+  await lockFor(time, 'once', 10)
+  assert.equal(sent.length, 1)
+  time.now += 24 * HOUR
+  await fail('once', 5)
+  assert.equal(sent.length, 2)
+})
+
+test('strangers and a known device are separate incidents, and no alert carries a code or a cookie', async t => {
+  clock(t)
+  const sent = telegram(t)
+  const { s, d } = await signIn('both', 'real-code-123')
+  for (let i = 0; i < 5; i++) assert.equal(await status('both', `guess-${i}-zz`), 401)
+  for (let i = 0; i < 5; i++) assert.equal(await status('both', `typo-${i}-zz`, { cookie: d }), 401)
+  assert.equal(sent.length, 2)
+  assert.match(sent[1], /ממכשיר שכבר נכנס בעבר/)
+  const all = sent.join()
+  for (const secret of ['real-code-123', 'guess-', 'typo-', s.slice(2), d.slice(2), idOf(d)]) assert.ok(!all.includes(secret), secret)
+})
+
+test('a failing Telegram does not change the login answer, and without settings nothing is sent', async t => {
+  const time = clock(t)
+  t.mock.method(console, 'error', () => {})
+  let reply = async () => { throw new TypeError('offline') }
+  const sent = telegram(t, () => reply())
+  await signIn('down')
+  await fail('down', 5)
+  time.now += 24 * HOUR
+  reply = async () => ({ ok: false, status: 500 })
+  await fail('down', 5)
+  assert.equal(sent.length, 2)
+  time.now += 24 * HOUR
+  delete process.env.TELEGRAM_CHAT_ID
+  await fail('down', 5)
+  assert.equal(sent.length, 2)
 })
