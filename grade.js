@@ -9,22 +9,34 @@ export function validateQuestions(questions) {
     if (typeof q.q !== 'string' || !q.q.trim()) fail('q (the question text) is required')
     const points = q.points ?? 1
     if (typeof points !== 'number' || !Number.isFinite(points) || points <= 0) fail('points must be a positive number')
+    if (q.explanation != null && typeof q.explanation !== 'string') fail('explanation must be text')
+    const explanation = q.explanation?.trim()
+    if (explanation?.length > 600) fail('explanation must be at most 600 characters')
+    // Left out when there is none, so old and new questions without one look alike.
+    const why = explanation ? { explanation } : {}
     if (written(q)) {
       if (typeof q.answer !== 'string' || !q.answer.trim()) fail('answer (model answer) is required for text and photo questions')
-      return { type: q.type, q: q.q, answer: q.answer, points }
+      return { type: q.type, q: q.q, answer: q.answer, points, ...why }
     }
     if (!Array.isArray(q.options) || q.options.length < 2 || q.options.some(o => typeof o !== 'string' || !o.trim())) {
       fail('options must be at least 2 non-empty strings')
     }
+    // Texts that look the same on the page are the same. Case and niqqud stay: either can be the point of a question.
+    const seen = new Map()
+    q.options.forEach((o, j) => {
+      const shown = o.normalize('NFC').trim().replace(/\s+/g, ' ')
+      if (seen.has(shown)) fail(`options ${seen.get(shown) + 1} and ${j + 1} have the same text; every option must be different`)
+      seen.set(shown, j)
+    })
     const inRange = i => Number.isInteger(i) && i >= 0 && i < q.options.length
     if (q.type === 'single') {
       if (!inRange(q.correct)) fail('correct must be the 0-based index of the right option')
-      return { type: 'single', q: q.q, options: q.options, correct: q.correct, points }
+      return { type: 'single', q: q.q, options: q.options, correct: q.correct, points, ...why }
     }
     if (!Array.isArray(q.correct) || !q.correct.length || !q.correct.every(inRange) || new Set(q.correct).size !== q.correct.length) {
       fail('correct must be a non-empty array of distinct 0-based option indexes')
     }
-    return { type: 'multi', q: q.q, options: q.options, correct: q.correct, points }
+    return { type: 'multi', q: q.q, options: q.options, correct: q.correct, points, ...why }
   })
 }
 
@@ -49,6 +61,46 @@ export function summarize(questions, results) {
     total += q.points
   })
   return { score: total ? Math.round((earned / total) * 100) : null, pending }
+}
+
+const INTRO_MAX = 2000
+// Bounds on context_only, so that a request stays about the same size however long the homework is.
+const CONTEXT_TEXT_MAX = 300
+const CONTEXT_MAX = 30
+// Opening questions are the ones usually referred back to.
+const CONTEXT_OPENING = 5
+
+const cut = (s, max) => s.length > max ? `${s.slice(0, max).toWellFormed()}…` : s
+
+// The child's answer as they saw it: option texts rather than indexes.
+function shownAnswer(q, answer) {
+  if (q.type === 'text') return answer ?? ''
+  if (q.type === 'photo') return answer ? '(photo, not included)' : ''
+  return [answer ?? []].flat().map(j => q.options[j]).join(', ')
+}
+
+// The grader's JSON input for the questions at idxs. The other questions go along only so that an
+// item which refers to one can be understood: no model answer, correct option or score.
+export function graderInput(a, idxs) {
+  const items = idxs.map(i => ({ i, number: i + 1, question: a.questions[i].q, model_answer: a.questions[i].answer, student_answer: a.answers[i] }))
+  let others = a.questions.flatMap((_, i) => (idxs.includes(i) ? [] : [i]))
+  if (others.length > CONTEXT_MAX) {
+    const distance = i => Math.min(...idxs.map(j => Math.abs(i - j)))
+    const nearest = others.slice(CONTEXT_OPENING).sort((x, y) => distance(x) - distance(y) || x - y)
+    others = [...others.slice(0, CONTEXT_OPENING), ...nearest.slice(0, CONTEXT_MAX - CONTEXT_OPENING)].sort((x, y) => x - y)
+  }
+  const context = others.map(i => ({
+    number: i + 1,
+    question: cut(a.questions[i].q, CONTEXT_TEXT_MAX),
+    student_answer: cut(shownAnswer(a.questions[i], a.answers[i]), CONTEXT_TEXT_MAX),
+  }))
+  return {
+    subject: a.subject,
+    intro: a.intro ? a.intro.slice(0, INTRO_MAX).toWellFormed() : undefined,
+    passage: a.passage || undefined,
+    items,
+    context_only: context.length ? context : undefined,
+  }
 }
 
 export function parseGrades(text, idxs, photoIdxs = []) {

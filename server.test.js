@@ -266,7 +266,8 @@ function runPage(html, { answer, globals = {}, canvas: fake }) {
     confirm: m => { seen.confirms.push(m); return true },
     ...globals,
   }
-  vm.runInNewContext(html.match(/<script>([\s\S]*)<\/script>/)[1], context)
+  // The first script: a result page with a practice block has a second one.
+  vm.runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], context)
   const submit = () => {
     let blocked = false
     form.on.submit({ preventDefault: () => { blocked = true } })
@@ -429,3 +430,439 @@ test('without createImageBitmap or toBlob the photo is shrunk another way, and w
   assert.equal(offline.slot.dataset.state, 'failed')
   assert.match(offline.slot.parts['.status'].textContent, /התמונה לא נשמרה/)
 })
+
+// ---- written work is never lost
+
+// Stubs the grader and Telegram for one test, and counts what reaches them.
+async function stubbed(run) {
+  const realFetch = globalThis.fetch
+  const seen = { graded: 0, reports: 0 }
+  globalThis.fetch = async (url, { body }) => {
+    if (!url.startsWith('https://openrouter.ai/')) {
+      seen.reports++
+      return { ok: true }
+    }
+    seen.graded++
+    const { items } = JSON.parse(JSON.parse(body).messages[1].content[0].text)
+    return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify(items.map(({ i }) => ({ i, score: 1, feedback: 'ok' }))) } }] }) }
+  }
+  Object.assign(process.env, { OPENROUTER_API_KEY: 'fake-key', TELEGRAM_BOT_TOKEN: 'fake-token', TELEGRAM_CHAT_ID: '1' })
+  try {
+    await run(seen)
+  } finally {
+    globalThis.fetch = realFetch
+    for (const k of ['OPENROUTER_API_KEY', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID']) delete process.env[k]
+  }
+}
+
+const HOST = 'dana.example.com'
+const written = [{ type: 'text', q: 'q', answer: 'a' }, { type: 'multi', q: 'q', options: ['first', 'second', 'third'], correct: [0] }]
+const homework = async (questions = written) => (await tool('create_assignment', { kid: 'dana', title: 't', subject: 's', questions })).id
+const view = async (id, cookie) => (await call(`/a/${id}`, { host: HOST, headers: { cookie } })).text()
+const send = (id, cookie, data) => call(`/a/${id}`, { method: 'POST', host: HOST, headers: { cookie }, body: new URLSearchParams(data) })
+const draftOf = pairs => JSON.stringify(pairs)
+
+// Runs the result page's script against a fake localStorage and the few elements it touches.
+function runResult(html, { draft = null, storage } = {}) {
+  const node = (hidden = false) => ({ hidden, textContent: '', children: [], appendChild(c) { this.children.push(c) } })
+  const nodes = { unsent: node(html.includes('id="unsent" hidden')), kept: node(), written: node() }
+  const store = { draft }
+  const localStorage = storage ?? { getItem: () => store.draft, removeItem: () => { store.draft = null }, setItem() {} }
+  vm.runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], { document: { getElementById: id => nodes[id], createElement: () => ({}), querySelectorAll: () => [] }, localStorage })
+  return { draft: store.draft, shown: !nodes.unsent.hidden, kept: nodes.kept.textContent, filled: nodes.written.children.map(c => c.textContent) }
+}
+
+test('two devices: the second send is told, sees its text, and the draft stays', () => stubbed(async seen => {
+  const id = await homework()
+  const tablet = await login(HOST), phone = await login(HOST)
+  await view(id, tablet)
+  await view(id, phone)
+  assert.equal((await send(id, tablet, [['q0', 'from the tablet']])).status, 303)
+  const stored = await tool('get_assignment', { id })
+  const counts = { ...seen }
+
+  const long = 'a long answer from the phone\r\n'.repeat(20)
+  const second = await send(id, phone, [['q0', long], ['q1', '0'], ['q1', '2']])
+  assert.equal(second.status, 200)
+  const html = await second.text()
+  assert.ok(html.includes('שיעורי הבית כבר הוגשו'))
+  assert.ok(html.includes('a long answer from the phone'))
+  assert.ok(html.includes('<p class="mine bidi">first, third</p>'))
+  assert.deepEqual(await tool('get_assignment', { id }), stored)
+  assert.deepEqual(seen, counts)
+
+  const draft = draftOf([['q0', long.replaceAll('\r\n', '\n')], ['q1', '0'], ['q1', '2']])
+  // The server already listed it, so the script adds nothing.
+  assert.deepEqual(runResult(html, { draft }), { draft, shown: true, kept: 'הוא נשמר במכשיר הזה.', filled: [] })
+  // A reload, or a visit from the home page, fills it from the draft.
+  const later = await view(id, phone)
+  const again = runResult(later, { draft })
+  assert.deepEqual([again.draft, again.shown], [draft, true])
+  assert.deepEqual(again.filled, ['שאלה 1', long.replaceAll('\r\n', '\n').trim(), 'שאלה 2', 'first, third'])
+}))
+
+test('the draft is removed only when it holds nothing that was not sent', () => stubbed(async () => {
+  const id = await homework()
+  const cookie = await login(HOST)
+  await send(id, cookie, [['q0', '  one\r\ntwo '], ['q1', '2'], ['q1', '0']])
+  const html = await view(id, cookie)
+  for (const draft of [draftOf([['q1', '0'], ['q0', 'one\ntwo  '], ['q1', '2']]), draftOf([['q0', ' ']]), '[]', null]) {
+    assert.deepEqual(runResult(html, { draft }), { draft: null, shown: false, kept: '', filled: [] }, draft)
+  }
+  for (const draft of [draftOf([['q0', 'one\ntwo']]), draftOf([['q0', 'one\ntwo'], ['q1', '0'], ['q1', '1']]), '{broken']) {
+    assert.equal(runResult(html, { draft }).draft, draft)
+  }
+  const fail = () => { throw new Error('blocked') }
+  assert.equal(runResult(html, { storage: { getItem: fail, removeItem: fail } }).shown, false)
+}))
+
+test('an unusable localStorage does not stop a retake', async () => {
+  const fail = () => { throw new Error('blocked') }
+  for (const localStorage of [{ getItem: fail, removeItem: fail }, { getItem: () => '{broken', removeItem() {} }]) {
+    const { slot, parts } = runPage(retakePage(1), { answer: () => ({ status: 204 }), globals: { localStorage } })
+    await parts.input.on.change()
+    assert.equal(slot.dataset.state, 'saved')
+  }
+})
+
+test('the same send twice is a redirect, and of two at once one is stored and the other told', () => stubbed(async () => {
+  const cookie = await login(HOST)
+  const id = await homework()
+  const same = [['q0', 'one\r\ntwo'], ['q1', '1']]
+  assert.equal((await send(id, cookie, same)).status, 303)
+  assert.equal((await send(id, cookie, same)).status, 303)
+
+  const other = await homework()
+  // Headers now, bodies later: both requests have read the unsubmitted row before either is sent.
+  const bodies = ['q0=first', 'q0=second'].map(body => {
+    let req
+    const status = new Promise((resolve, reject) => {
+      req = http.request({ port: server.address().port, path: `/a/${other}`, method: 'POST', headers: { host: HOST, cookie, 'content-type': 'application/x-www-form-urlencoded', 'content-length': body.length } }, res => resolve(res.resume().statusCode))
+      req.on('error', reject).flushHeaders()
+    })
+    return { status, end: () => req.end(body) }
+  })
+  await new Promise(r => setTimeout(r, 100))
+  for (const b of bodies) b.end()
+  assert.deepEqual((await Promise.all(bodies.map(b => b.status))).sort(), [200, 303])
+}))
+
+test('an empty send over a full one shows the message only', () => stubbed(async () => {
+  const id = await homework()
+  const cookie = await login(HOST)
+  await send(id, cookie, [['q0', 'full']])
+  const res = await send(id, cookie, [])
+  assert.equal(res.status, 200)
+  const html = await res.text()
+  assert.ok(html.includes('id="unsent">') && html.includes('<div id="written"></div>'))
+  assert.deepEqual((await tool('get_assignment', { id })).untrusted_child_text.answers, ['full', []])
+}))
+
+test('"</script>" in an answer or a draft does not break the page', () => stubbed(async () => {
+  const id = await homework()
+  const cookie = await login(HOST)
+  const nasty = '</script><script>alert(1)</script> \u2028\u2029'
+  await send(id, cookie, [['q0', nasty]])
+  const html = await view(id, cookie)
+  // Only the page's own two scripts: the draft one, and the practice one for the missed choice.
+  assert.equal(html.split('</script>').length, 3)
+  assert.equal(runResult(html, { draft: draftOf([['q0', nasty]]) }).draft, null)
+  assert.equal(runResult(html, { draft: draftOf([['q0', `${nasty} more`]]) }).shown, true)
+}))
+
+test('a 5000-character answer with many newlines is sent whole and its draft removed', () => stubbed(async () => {
+  const id = await homework()
+  const cookie = await login(HOST)
+  const typed = 'abcd\n'.repeat(1000).slice(0, 4999) + 'z'
+  await send(id, cookie, [['q0', typed.replaceAll('\n', '\r\n')]])
+  assert.equal((await tool('get_assignment', { id })).untrusted_child_text.answers[0], typed)
+  assert.equal(runResult(await view(id, cookie), { draft: draftOf([['q0', typed]]) }).draft, null)
+}))
+
+// Runs the assignment page's script over the fields the page holds.
+function runForm(html, { draft = [], confirmed = true } = {}) {
+  const text = s => s.replace(/&(amp|lt|gt|quot|#39);/g, (_, e) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" })[e])
+  const fields = [
+    ...[...html.matchAll(/<textarea id="q\d+" name="(q\d+)"[^>]*>([\s\S]*?)<\/textarea>/g)].map(([, name, v]) => ({
+      name, type: 'textarea', value: text(v), defaultValue: text(v),
+      // The print copy beside the box.
+      nextElementSibling: { textContent: '' }, parentNode: { classList: { toggle() {} } },
+    })),
+    ...[...html.matchAll(/<input type="(radio|checkbox)" name="(q\d+)" value="(\d+)"( checked)?>/g)].map(([, type, name, value, on]) => ({ type, name, value, checked: !!on, defaultChecked: !!on })),
+  ]
+  const element = (extra = {}) => ({ dataset: {}, on: {}, addEventListener(type, fn) { this.on[type] = fn }, ...extra })
+  const boxes = Object.fromEntries([...html.matchAll(/id="(before\d+)" hidden/g)].map(([, id]) => {
+    const button = element()
+    return [id, { hidden: true, button, querySelector: () => button }]
+  }))
+  const slots = [...html.matchAll(/<div class="photo"[^>]*?( data-state="saved")?>/g)].map(([, saved]) => element({ dataset: saved ? { state: 'saved' } : {}, querySelector: () => element() }))
+  const form = element({ querySelectorAll: selector => fields.filter(f => selector === `[name="${f.name}"]`) })
+  const seen = { confirms: [], stored: null }
+  vm.runInNewContext(html.match(/<script>([\s\S]*)<\/script>/)[1], {
+    document: { getElementById: id => (id === 'f' ? form : boxes[id] ?? element()), querySelectorAll: () => slots },
+    localStorage: { getItem: () => draftOf(draft), setItem: (_, v) => { seen.stored = JSON.parse(v) } },
+    FormData: class { *[Symbol.iterator]() { for (const f of fields) if (f.type === 'textarea' || f.checked) yield [f.name, f.value] } },
+    confirm: m => { seen.confirms.push(m); return confirmed },
+  })
+  const submit = () => {
+    let blocked = false
+    form.on.submit({ preventDefault: () => { blocked = true } })
+    return !blocked
+  }
+  const values = name => fields.filter(f => f.name === name && (f.type === 'textarea' || f.checked)).map(f => f.value)
+  const input = () => form.on.input()
+  return { fields, boxes, seen, submit, values, input }
+}
+
+test('sending with blanks asks once with their number, saves the draft first, and cancel sends nothing', async () => {
+  const id = await homework([...written, photoQuestion])
+  const cookie = await login(HOST)
+  const blank = await view(id, cookie)
+  const count = (html, draft) => {
+    const page = runForm(html, { draft, confirmed: false })
+    assert.equal(page.submit(), false)
+    assert.equal(page.seen.confirms.length, 1)
+    assert.ok(page.seen.stored)
+    return page.seen.confirms[0].match(/נשארו (\d+)/)?.[1]
+  }
+  assert.equal(count(blank), '3')
+  assert.equal(count(blank, [['q0', 'x']]), '2')
+  await upload(`/a/${id}/photo/2`, cookie)
+  const withPhoto = await view(id, cookie)
+  assert.equal(count(withPhoto), '2')
+  assert.equal(count(withPhoto, [['q0', 'x'], ['q1', '1']]), undefined)
+})
+
+test('a photo chosen after another device sent says so, without a reload, and does not block sending', async () => {
+  const id = await photoHomework()
+  const cookie = await login(HOST)
+  const { slot, parts, seen, submit } = runPage(await view(id, cookie), { answer: () => ({ status: 409 }) })
+  await parts.input.on.change()
+  assert.deepEqual([slot.dataset.state, seen.reloads, parts.input.disabled, parts.button.hidden, parts.img.hidden], ['late', 0, true, true, false])
+  assert.match(parts['.status'].textContent, /התמונה הזאת לא נשמרה/)
+  assert.equal(submit(), true)
+})
+
+// Sends, then reopens: the page holds what was sent.
+async function reopenedPage(cookie) {
+  const id = await homework()
+  await send(id, cookie, [['q0', 'sent text'], ['q1', '0']])
+  await tool('reopen_assignment', { id })
+  return view(id, cookie)
+}
+
+test('on a reopened page a different draft wins the field, with the sent text one tap away', () => stubbed(async () => {
+  const html = await reopenedPage(await login(HOST))
+  const draft = [['q0', 'typed on the phone'], ['q1', '2']]
+  const refused = runForm(html, { draft, confirmed: false })
+  assert.deepEqual([refused.values('q0'), refused.values('q1'), refused.boxes.before0.hidden], [['typed on the phone'], ['0'], false])
+  refused.boxes.before0.button.on.click()
+  assert.deepEqual(refused.values('q0'), ['typed on the phone'])
+
+  const page = runForm(html, { draft })
+  page.boxes.before0.button.on.click()
+  assert.deepEqual([page.values('q0'), page.boxes.before0.hidden], [['sent text'], true])
+  assert.equal(page.fields[0].nextElementSibling.textContent, 'sent text')
+  assert.deepEqual(page.seen.stored, [['q0', 'sent text'], ['q1', '0'], ['_sent', '["sent text",[0]]']])
+
+  for (const same of [[], [['q0', '']], [['q0', 'sent text\r\n']]]) {
+    const kept = runForm(html, { draft: same })
+    assert.equal(kept.values('q0')[0].trim(), 'sent text')
+    assert.equal(kept.boxes.before0.hidden, true)
+  }
+}))
+
+// Runs the practice script against a fake DOM built from the result page's own practice blocks.
+function runPractice(html) {
+  const element = (extra = {}) => {
+    const on = {}
+    return { hidden: false, textContent: '', on, addEventListener: (type, fn) => { on[type] = fn }, ...extra }
+  }
+  let focused
+  const cards = [...html.matchAll(/<div class="practice" data-right="([^"]*)" hidden>([\s\S]*?)<\/fieldset>/g)].map(([, right, body]) => {
+    const inputs = [...body.matchAll(/<input [^>]*value="(\d+)"/g)].map(([, value]) => ({ value, checked: false }))
+    const check = element(), reveal = element(), status = element(), answer = element({ focus() { focused = this } })
+    const box = element({
+      hidden: true, getAttribute: () => right, querySelectorAll: () => inputs,
+      querySelector: k => ({ '.check': check, '.reveal': reveal })[k],
+    })
+    box.parentNode = { querySelector: k => ({ '.try-status': status, '.answer': answer })[k] }
+    const pick = (...values) => {
+      for (const el of inputs) el.checked = values.includes(Number(el.value))
+      box.on.change()
+    }
+    const press = button => { button.on.click(); return status.textContent }
+    return { box, answer, status, pick, check: () => press(check), reveal: () => press(reveal), isFocused: () => focused === answer }
+  })
+  const script = html.match(/<script>(?:(?!<\/script>)[\s\S])*<\/script>\s*<script>([\s\S]*?)<\/script>/)[1]
+  // Only a document: a call to fetch or a use of localStorage would throw.
+  const forbidden = () => { throw new Error('the practice try must not send or store anything') }
+  const context = { document: { querySelectorAll: () => cards.map(c => c.box) }, fetch: forbidden }
+  Object.defineProperty(context, 'localStorage', { get: forbidden })
+  vm.runInNewContext(script, context)
+  return cards
+}
+
+const practicePage = () => result({
+  id: 'x', title: 't', subject: 's', submitted_at: Date.now(), score: 0, answers: [1, [0]], results: [{ score: 0 }, { score: 0.5 }],
+  questions: [{ type: 'single', q: 'q', options: ['a', 'b'], correct: 0, points: 1 }, { type: 'multi', q: 'q', options: ['a', 'b', 'c'], correct: [2, 0], points: 1 }],
+})
+const WRONG = '✗ עוד לא. אפשר לנסות שוב, או להראות את התשובה'
+
+test('the practice script hides the answer until the right one is picked', () => {
+  const [card] = runPractice(practicePage())
+  assert.deepEqual([card.box.hidden, card.answer.hidden, card.status.textContent], [false, true, ''])
+  assert.equal(card.check(), 'קודם בוחרים תשובה')
+  card.pick(1)
+  assert.equal(card.status.textContent, '')
+  assert.equal(card.check(), WRONG)
+  assert.equal(card.answer.hidden, true)
+  card.pick(0)
+  assert.equal(card.status.textContent, '')
+  assert.equal(card.check(), '✓ נכון! (בתרגול)')
+  assert.deepEqual([card.box.hidden, card.answer.hidden, card.isFocused()], [true, false, true])
+})
+
+test('a practice try at several options needs the exact set', () => {
+  const [, card] = runPractice(practicePage())
+  for (const picks of [[0], [0, 1, 2], [1, 2]]) {
+    card.pick(...picks)
+    assert.equal(card.check(), WRONG, String(picks))
+  }
+  card.pick(2, 0)
+  assert.equal(card.check(), '✓ נכון! (בתרגול)')
+  assert.equal(card.answer.hidden, false)
+})
+
+test('the answer can just be shown, and each question stays on its own', () => {
+  const [first, second] = runPractice(practicePage())
+  first.pick(1)
+  first.check()
+  assert.equal(second.status.textContent, '')
+  assert.equal(second.reveal(), '')
+  assert.deepEqual([second.box.hidden, second.answer.hidden, second.isFocused()], [true, false, true])
+  assert.deepEqual([first.box.hidden, first.answer.hidden, first.status.textContent], [false, true, WRONG])
+})
+
+test('a page with a retake and a missed choice question runs both scripts', async () => {
+  const html = result({
+    id: 'x', title: 't', subject: 's', submitted_at: Date.now(), score: 0, answers: ['📷', 1],
+    results: [{ score: null, unreadable: true }, { score: 0 }],
+    questions: [photoQuestion, { type: 'single', q: 'q', options: ['a', 'b'], correct: 0, points: 1 }],
+  })
+  const { parts, seen } = runPage(html, { answer: () => ({ status: 204 }) })
+  await parts.input.on.change()
+  assert.equal(seen.reloads, 1)
+  const [card] = runPractice(html)
+  assert.equal(card.answer.hidden, true)
+})
+
+test('opening the result page again changes no score, stats or Telegram message', async () => {
+  const realFetch = globalThis.fetch
+  const sent = []
+  globalThis.fetch = async (url, { body }) => { sent.push(JSON.parse(body).text); return { ok: true } }
+  Object.assign(process.env, { TELEGRAM_BOT_TOKEN: 'fake-token', TELEGRAM_CHAT_ID: '1' })
+  try {
+    const { id } = await tool('create_assignment', { kid: 'noam', title: 't', subject: 's', questions: [{ type: 'single', q: 'q', options: ['a', 'b'], correct: 0 }] })
+    const host = 'noam.example.com'
+    const cookie = await login(host)
+    await call(`/a/${id}`, { method: 'POST', host, headers: { cookie }, body: new URLSearchParams({ q0: '1' }) })
+    const state = async () => [await tool('get_assignment', { id }), await tool('get_stats', {}), [...sent]]
+    const before = await state()
+    assert.equal(before[2].length, 1)
+    for (let n = 0; n < 3; n++) assert.ok((await (await call(`/a/${id}`, { host, headers: { cookie } })).text()).includes('class="practice"'))
+    assert.deepEqual(await state(), before)
+  } finally {
+    globalThis.fetch = realFetch
+    delete process.env.TELEGRAM_BOT_TOKEN
+    delete process.env.TELEGRAM_CHAT_ID
+  }
+})
+
+test('an explanation is nowhere in a page before the homework is sent', async () => {
+  const marker = 'MARKER-7Q'
+  const questions = [
+    { type: 'single', q: 'q', options: ['a', 'b'], correct: 0 },
+    { type: 'multi', q: 'q', options: ['a', 'b'], correct: [0] },
+    { type: 'text', q: 'q', answer: 'a' },
+    { type: 'photo', q: 'q', answer: 'a' },
+  ].map(q => ({ ...q, explanation: marker }))
+  const { id } = await tool('create_assignment', { kid: 'noam', title: 't', subject: 's', questions })
+  const host = 'noam.example.com'
+  const cookie = await login(host)
+  const page = async path => (await call(path, { host, headers: { cookie } })).text()
+  assert.equal(await upload(`/a/${id}/photo/3`, cookie, JPEG, {}, host), 204)
+  for (const path of [`/a/${id}`, '/']) assert.ok(!(await page(path)).includes(marker), path)
+
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ choices: [{ message: { content: '[{"i":2,"score":1},{"i":3,"score":1}]' } }] }) })
+  process.env.OPENROUTER_API_KEY = 'test'
+  try {
+    await call(`/a/${id}`, { method: 'POST', host, headers: { cookie }, body: new URLSearchParams({ q0: '1', q2: 'x' }) })
+    assert.equal((await page(`/a/${id}`)).split(marker).length - 1, 4)
+    assert.ok(!(await page('/')).includes(marker))
+  } finally {
+    globalThis.fetch = realFetch
+    delete process.env.OPENROUTER_API_KEY
+  }
+})
+
+test('create_assignment asks for an explanation, and get_assignment returns it', async () => {
+  const { result } = await (await mcp({ method: 'tools/list' })).json()
+  const create = result.tools.find(t => t.name === 'create_assignment')
+  assert.match(create.description, /Write a short, age-appropriate explanation for every question\./)
+  const item = create.inputSchema.properties.questions.items
+  assert.deepEqual([item.properties.explanation.type, item.properties.explanation.maxLength], ['string', 600])
+  assert.match(item.properties.explanation.description, /^Write one for every question/)
+  assert.ok(!item.required.includes('explanation'))
+
+  const question = { type: 'single', q: 'q', options: ['a', 'b'], correct: 0 }
+  const { id } = await tool('create_assignment', { kid: 'noam', title: 't', subject: 's', questions: [{ ...question, explanation: ' because ' }] })
+  assert.equal((await tool('get_assignment', { id })).questions[0].explanation, 'because')
+
+  const count = async () => (await (await mcp({ method: 'tools/call', params: { name: 'list_assignments', arguments: { kid: 'noam' } } })).json()).result.content[1].text
+  const before = await count()
+  const bad = await (await mcp({ method: 'tools/call', params: { name: 'create_assignment', arguments: { kid: 'noam', title: 't', subject: 's', questions: [question, { ...question, explanation: 7 }] } } })).json()
+  assert.deepEqual([bad.result.isError, bad.result.content[0].text], [true, 'question 2: explanation must be text'])
+  assert.equal(await count(), before)
+})
+
+test('a draft made on a reopened page is restored exactly after a reload', () => stubbed(async () => {
+  const marker = 'MARKER-EXPLAIN'
+  const questions = [
+    { type: 'single', q: 'q', options: ['a', 'b'], correct: 0 },
+    { type: 'multi', q: 'q', options: ['a', 'b', 'c'], correct: [0] },
+    { type: 'text', q: 'q', answer: 'a' },
+  ].map(q => ({ ...q, explanation: marker }))
+  const id = await homework(questions)
+  const cookie = await login(HOST)
+  await send(id, cookie, [['q0', '1'], ['q1', '1'], ['q1', '2'], ['q2', 'old text']])
+  assert.ok((await view(id, cookie)).includes(marker))
+  await tool('reopen_assignment', { id })
+  const html = await view(id, cookie)
+  // Nothing of the earlier send's practice or explanations.
+  assert.ok(!html.includes(marker) && !html.includes('class="practice"'))
+
+  const answers = page => ['q0', 'q1', 'q2'].map(page.values)
+  const edit = (page, changes) => {
+    for (const f of page.fields) {
+      if (f.type === 'textarea') f.value = changes[f.name]
+      else f.checked = changes[f.name].includes(f.value)
+    }
+    page.input()
+  }
+  for (const changes of [{ q0: ['0'], q1: ['0'], q2: '' }, { q0: [], q1: [], q2: 'new text' }]) {
+    const page = runForm(html)
+    edit(page, changes)
+    const reloaded = runForm(html, { draft: page.seen.stored })
+    assert.deepEqual(answers(reloaded), [changes.q0, changes.q1, [changes.q2]])
+    // The sent text is still one tap away.
+    assert.equal(reloaded.boxes.before2.hidden, false)
+  }
+
+  // Unmarked, or saved over an older sent version: a sent choice stays, and empty text does not clear.
+  const older = [['q0', '0'], ['q1', '0'], ['q2', '']]
+  for (const draft of [older, [...older, ['_sent', '[0,[0],"earlier"]']]]) {
+    assert.deepEqual(answers(runForm(html, { draft })), [['1'], ['1', '2'], ['old text']])
+  }
+}))

@@ -162,6 +162,82 @@ test("a parent's note on a correction is isolated and escaped", () => {
   assert.ok(result(a).includes(`<p class="bidi">&lt;b&gt; כי ${bdi('12 - 5 = 7')}</p>`))
 })
 
+const single = { type: 'single', q: 'q', options: ['a', 'b', 'c'], correct: 0, points: 1 }
+const multi = { type: 'multi', q: 'q', options: ['a', 'b', 'c'], correct: [2, 0], points: 1 }
+// One question on a result page, with what the child answered and how it was graded.
+const graded = (question, answer, res, explanation = 'MARK') =>
+  result(make({ questions: [{ ...question, ...(explanation && { explanation }) }], answers: [answer], results: [res] }))
+const why = '<p class="meta">הסבר:</p><p class="bidi why">MARK</p>'
+
+test('the explanation shows once the answer has its grade', () => {
+  const text = { type: 'text', q: 'q', answer: 'a', points: 1 }
+  for (const html of [
+    graded(single, 0, { score: 1 }), graded(single, 1, { score: 0 }), graded(multi, [0], { score: 0.5 }),
+    graded(text, 'x', { score: 0.5, feedback: 'f' }), graded({ ...text, type: 'photo' }, '📷 תמונה', { score: 1 }),
+  ]) assert.ok(html.includes(why))
+})
+
+test('no explanation while an answer waits, for an unreadable photo, or after a correction', () => {
+  const photo = { type: 'photo', q: 'q', answer: 'a', points: 1 }
+  for (const html of [
+    graded({ ...photo, type: 'text' }, 'x', { score: null }),
+    graded(photo, '📷 תמונה', { score: null }),
+    graded(photo, '📷 תמונה', { score: null, unreadable: true }),
+    graded(single, 1, { score: 0, correction: { original: 0 } }),
+    graded(photo, '📷 תמונה', { score: 1, correction: { original: 0 } }),
+  ]) assert.ok(!html.includes('MARK') && !html.includes('הסבר'))
+})
+
+test('a question without an explanation has no empty part', () => {
+  for (const html of [graded(single, 1, { score: 0 }, ''), graded(single, 0, { score: 1 }, '')]) {
+    assert.ok(!html.includes('הסבר') && !html.includes('undefined') && !html.includes('class="bidi why"'))
+  }
+})
+
+test('the explanation is escaped and its arithmetic isolated', () => {
+  assert.ok(graded(single, 0, { score: 1 }, '<b> כי 12 - 5 = 7').includes(`<p class="bidi why">&lt;b&gt; כי ${bdi('12 - 5 = 7')}</p>`))
+})
+
+const hasPractice = html => html.includes('<div class="practice"')
+
+test('a missed choice question offers a practice try, with the answer still visible without the script', () => {
+  for (const [question, answer, score] of [[single, 1, 0], [single, null, 0], [multi, [0], 0.5], [multi, [], 0]]) {
+    const html = graded(question, answer, { score })
+    assert.ok(hasPractice(html), `${question.type} ${answer}`)
+    assert.match(html, /<div class="practice" data-right="[\d,]+" hidden>/)
+    // The explanation waits with the answer, and the answer itself is not hidden by the server.
+    assert.match(html, /<div class="answer" tabindex="-1">(?:(?!<\/div><\/div>)[\s\S])*התשובה הנכונה/)
+    assert.ok(html.indexOf(why) > html.indexOf('<div class="answer"'))
+    assert.equal(html.split('<script>').length - 1, 2)
+    assert.ok(!html.includes('<form'))
+  }
+})
+
+test('no practice for a right, written or corrected question, and then no practice script', () => {
+  for (const html of [
+    graded(single, 0, { score: 1 }),
+    graded(multi, [0, 2], { score: 1 }),
+    graded({ type: 'text', q: 'q', answer: 'a', points: 1 }, 'x', { score: 0 }),
+    graded({ type: 'photo', q: 'q', answer: 'a', points: 1 }, '📷 תמונה', { score: 0 }),
+    graded(single, 1, { score: 0, correction: { original: 0 } }),
+  ]) {
+    assert.ok(!hasPractice(html) && !html.includes('class="answer"'))
+    assert.equal(html.split('<script>').length - 1, 1)
+  }
+})
+
+test('the practice options mark the earlier picks, and the right indexes are sorted', () => {
+  const html = graded(multi, [1], { score: 0 })
+  assert.ok(html.includes('data-right="0,2"'))
+  assert.deepEqual(multi.correct, [2, 0])
+  const box = html.slice(html.indexOf('<div class="practice"'), html.indexOf('<p class="try-status"'))
+  assert.equal(box.match(/type="checkbox" name="try0" value="\d" autocomplete="off"/g).length, 3)
+  assert.equal(box.split('הבחירה הקודמת').length - 1, 1)
+  assert.match(box, /value="1"[^>]*><span class="bidi">b<\/span><span class="meta" style="flex:none">הבחירה הקודמת/)
+  assert.ok(box.includes('אפשר לסמן יותר מתשובה אחת') && !box.includes('התשובה הנכונה'))
+  assert.ok(graded(single, 1, { score: 0 }).includes('type="radio" name="try0"'))
+})
+
 test('5,000 characters of anything the tokenizer accepts are quick', () => {
   const units = [
     '1', '.', ',', ' ', '\t', '\u00a0', '\n', '(', ')', '[', ']', '+', '-', '−', '–', '×', '÷', '*', '·', '/', ':', '=', '≠', '<', '>', '^', '±',
@@ -304,4 +380,25 @@ test('a typed answer is copied in full for printing, also from a draft', () => {
   empty.box.value = ''
   empty.on.input()
   assert.ok(!empty.classes.has('typed'))
+})
+
+test('a reopened homework is filled in, escaped, with the sent text isolated only outside the textarea', () => {
+  const answer = '12 - 5 ואז </textarea><b>'
+  const html = assignment(make({ submitted_at: null, answers: [answer] }))
+  assert.ok(html.includes(`maxlength="5000">${esc(answer)}</textarea>`))
+  assert.ok(html.includes(`<p class="mine bidi">${bdi('12 - 5')} ואז &lt;/textarea&gt;&lt;b&gt;</p>`))
+  assert.ok(!assignment(make({ submitted_at: null, answers: null })).includes('id="before0"'))
+})
+
+test('a late send is shown back, escaped and isolated', () => {
+  const a = make({
+    questions: [{ type: 'text', q: 'q', answer: 'a', points: 1 }, { type: 'multi', q: 'q', options: ['8 - 3', '<i>'], correct: [0], points: 1 }],
+    answers: ['', []], results: [{ score: 0 }, { score: 0 }],
+  })
+  const html = result(a, ['12 - 5 ואז <b>', [0, 1]])
+  assert.ok(html.includes('id="unsent">'))
+  assert.ok(html.includes(`<p class="mine bidi">${bdi('12 - 5')} ואז &lt;b&gt;</p>`))
+  assert.ok(html.includes(`<p class="mine bidi">${bdi('8 - 3')}, &lt;i&gt;</p>`))
+  assert.ok(result(a, ['', []]).includes('<div id="written"></div>'))
+  assert.ok(result(a).includes('id="unsent" hidden>'))
 })

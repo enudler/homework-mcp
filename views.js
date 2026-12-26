@@ -1,4 +1,4 @@
-import { gradable } from './grade.js'
+import { gradable, written } from './grade.js'
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 
@@ -251,7 +251,7 @@ fieldset{border:0;margin:0;padding:0;min-width:0}
 .shot{display:block;max-width:100%;border-radius:12px;margin:.6rem 0}
 .shot[hidden]{display:none}
 .photo .status{font-weight:600}
-.photo[data-state=failed] .status{color:var(--bad)}
+.photo[data-state=failed] .status,.photo[data-state=late] .status{color:var(--bad)}
 .passage{background:#fffdf6;border:1px solid var(--line);border-radius:16px;padding:1rem 1.1rem;margin:.7rem 0}
 /* A table too wide for the screen scrolls by itself; its words are not broken apart to fit. */
 .scroll{overflow-x:auto;margin:.5rem 0}
@@ -264,6 +264,10 @@ th,td{border:1px solid var(--line);padding:.3rem .5rem;text-align:start;vertical
 .verdict{font-weight:700;margin-bottom:.4rem}
 .verdict.ok,.verdict.mid,.verdict.bad{background:none}
 .mine{background:var(--bg);border-radius:10px;padding:.5rem .7rem;margin:.4rem 0}
+.why{overflow-wrap:anywhere}
+.opt .bidi{min-width:0;overflow-wrap:anywhere}
+.try-status{font-weight:600}
+@media print{.practice,.try-status{display:none!important}.answer[hidden]{display:block!important}}
 .err{color:var(--bad);font-weight:600}
 .login{max-width:24rem;margin:12vh auto 0;text-align:center}
 .login form{display:grid;gap:.8rem;margin-top:1.2rem}
@@ -301,14 +305,24 @@ const provisional = a => a.score !== null && !!a.results?.some(r => r.score === 
 export const login = (name, isNew, error) => page(`העבודות של ${name}`, `
 <div class="login">
   <h1>שלום ${esc(name)} 👋</h1>
-  <p>${isNew ? 'בוחרים קוד סודי שקל לזכור (לפחות 4 תווים). זה יהיה קוד הכניסה מעכשיו.' : 'מה הקוד הסודי?'}</p>
+  <p>${isNew ? 'בוחרים קוד סודי שקל לזכור (לפחות 6 תווים). זה יהיה קוד הכניסה מעכשיו.' : 'מה הקוד הסודי?'}</p>
   <form method="post" action="/login">
-    <input type="password" name="code" aria-label="קוד סודי" required minlength="4" maxlength="64" autofocus
+    <input type="password" name="code" aria-label="קוד סודי" required minlength="${isNew ? 6 : 4}" maxlength="64" autofocus
       autocomplete="${isNew ? 'new-password' : 'current-password'}">
     ${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}
     <button>${isNew ? 'שמירה וכניסה' : 'כניסה'}</button>
   </form>
 </div>`)
+
+// How long a locked sign-in still has to wait, said kindly.
+export function waitMessage(ms) {
+  const total = Math.ceil(ms / 60_000), h = Math.floor(total / 60), m = total % 60
+  const hours = h && (h === 1 ? 'שעה' : h === 2 ? 'שעתיים' : `${h} שעות`)
+  const minutes = m && (m === 1 ? 'דקה' : m === 2 ? 'שתי דקות' : `${m} דקות`)
+  // "and" is written onto a word, and with a hyphen before a digit.
+  const time = hours && minutes ? `${hours} ו${/^\d/.test(minutes) ? '-' : ''}${minutes}` : hours || minutes
+  return `עשינו כמה ניסיונות, ועכשיו זמן להפסקה קטנה 🙂 אפשר לנסות שוב בעוד ${time}. אם הקוד נשכח, אפשר לבקש עזרה מההורים.`
+}
 
 const SCHOOL_SITES = [['גלים', 'https://pro.galim.org.il/?lang=he'], ['אופק', 'https://myofek.cet.ac.il/he']]
 
@@ -328,7 +342,7 @@ export function home(name, rows, hasCalendar, login) {
 <a class="card ${a.submitted_at ? '' : 'todo'}" href="/a/${a.id}">
   <span class="grow">
     <span class="title bidi">${show(a.title)}</span><br>
-    <span class="chip">${show(a.subject)}</span>
+    <span class="chip">${show(a.subject)}</span>${!a.submitted_at && a.answers ? ' <span class="chip">נפתח שוב</span>' : ''}
     <span class="meta">${a.questions.length} שאלות · ${a.submitted_at ? `הוגש ${day(a.submitted_at)}` : `נוסף ${day(a.created_at)}`}</span>
   </span>
   ${!a.submitted_at ? '<span class="go">להתחיל ←</span>'
@@ -427,9 +441,9 @@ ${a.passage ? passageHtml(a.passage) : ''}`
 const qtext = (q, i, tag, attrs = '') => `<${tag}${attrs} class="qt"><span class="n">${i + 1}.</span><span class="bidi">${show(q.q)}</span></${tag}>`
 
 // One photo answer: the chosen file is shrunk and saved on the server at once.
-const photoSlot = (a, i, { src, saved, busy, reload }) => `<div class="photo" data-url="/a/${a.id}/photo/${i}" data-busy="${busy}"${saved ? ' data-state="saved"' : ''}${reload ? ' data-reload' : ''}>
+const photoSlot = (a, i, { src, saved, busy, reload, status = saved ? 'התמונה נשמרה' : '' }) => `<div class="photo" data-url="/a/${a.id}/photo/${i}" data-busy="${busy}"${saved ? ' data-state="saved"' : ''}${reload ? ' data-reload' : ''}>
 <input type="file" id="p${i}" accept="image/*" class="noprint">
-<p class="status noprint" role="status">${saved ? 'התמונה נשמרה' : ''}</p>
+<p class="status noprint" role="status">${status}</p>
 <button type="button" class="ghost noprint" hidden>לנסות שוב</button>
 <img class="shot" alt="" ${src ? `src="/a/${a.id}/photo/${i}" onerror="this.hidden=true"` : 'hidden'}>
 </div>`
@@ -471,7 +485,7 @@ for (const slot of photoSlots) {
     status.textContent = text
     retry.hidden = state !== 'failed'
     // A saved retake may wait here for the reload, and takes no other photo.
-    inp.disabled = state === 'sending' || (state === 'saved' && 'reload' in slot.dataset)
+    inp.disabled = state === 'sending' || state === 'late' || (state === 'saved' && 'reload' in slot.dataset)
   }
   const upload = async () => {
     show('sending', slot.dataset.busy)
@@ -482,6 +496,8 @@ for (const slot of photoSlots) {
     } catch (e) {}
     // Only 204 is success: an expired session redirects to the login page, which answers 200.
     if (code !== 204 && code !== 409) return show('failed', 'התמונה לא נשמרה. אפשר לנסות שוב, ואם זה לא עוזר, לרענן את הדף.')
+    // Sent from another device meanwhile: a reload would drop the only copy on this page.
+    if (code === 409 && !('reload' in slot.dataset)) return show('late', 'שיעורי הבית כבר הוגשו והתמונה הזאת לא נשמרה. אפשר לרענן את הדף כדי לראות מה הוגש.')
     show('saved', 'התמונה נשמרה')
     if (code === 409 || 'reload' in slot.dataset) reloadWanted = true
     reloadWhenIdle()
@@ -511,17 +527,22 @@ for (const slot of photoSlots) {
 
 export function assignment(a, saved = []) {
   const question = (q, i) => {
+    // Set only on a reopened homework: what was sent before.
+    const old = a.answers?.[i]
     if (q.type === 'text') {
-      return `<div class="card q">${qtext(q, i, 'label', ` for="q${i}"`)}<textarea id="q${i}" name="q${i}" dir="auto" maxlength="5000"></textarea><div class="print-answer bidi"></div></div>`
+      return `<div class="card q">${qtext(q, i, 'label', ` for="q${i}"`)}<textarea id="q${i}" name="q${i}" dir="auto" maxlength="5000">${esc(old)}</textarea><div class="print-answer bidi"></div>${old ? `
+<div class="noprint" id="before${i}" hidden><p class="meta">מה שהוגש קודם:</p><p class="mine bidi">${show(old)}</p><button type="button" class="ghost">להשתמש בזה</button></div>` : ''}</div>`
     }
     if (q.type === 'photo') {
+      const stored = saved.includes(i), purged = !stored && !!old
       return `<div class="card q">${qtext(q, i, 'label', ` for="p${i}"`)}<p class="hint">פותרים במחברת, מצלמים ומעלים את התמונה</p>
-${photoSlot(a, i, { src: saved.includes(i), saved: saved.includes(i), busy: 'שולחים את התמונה…' })}</div>`
+${photoSlot(a, i, { src: stored, saved: stored || purged, busy: 'שולחים את התמונה…', status: purged ? 'התמונה כבר נשלחה. אפשר לצלם חדשה.' : undefined })}</div>`
     }
     const kind = q.type === 'single' ? 'radio' : 'checkbox'
+    const picked = new Set([].concat(old ?? []))
     return `<div class="card q"><fieldset>${qtext(q, i, 'legend')}
 ${q.type === 'multi' ? '<p class="hint">אפשר לסמן יותר מתשובה אחת</p>' : ''}
-${q.options.map((o, j) => `<label class="opt"><input type="${kind}" name="q${i}" value="${j}"><span class="bidi">${show(o)}</span></label>`).join('')}
+${q.options.map((o, j) => `<label class="opt"><input type="${kind}" name="q${i}" value="${j}"${picked.has(j) ? ' checked' : ''}><span class="bidi">${show(o)}</span></label>`).join('')}
 </fieldset></div>`
   }
   return page(a.title, `${header(a)}
@@ -535,23 +556,52 @@ ${a.questions.map(question).join('')}
 <script>
 const f = document.getElementById('f'), key = 'draft:${a.id}', total = ${a.questions.length}
 const names = () => new Set([...new FormData(f)].filter(([, v]) => v.trim()).map(([k]) => k))
+// Set only on a reopened page: marks a draft with the sent version it was saved over.
+const mark = ${scriptJson(a.answers ? [['_sent', JSON.stringify(a.answers)]] : [])}
+function printCopy(box) {
+  box.nextElementSibling.textContent = box.value
+  box.parentNode.classList.toggle('typed', !!box.value.trim())
+}
 try {
-  for (const [k, v] of JSON.parse(localStorage.getItem(key) || '[]')) {
-    for (const el of f.querySelectorAll('[name="' + k + '"]')) {
-      if (el.type === 'radio' || el.type === 'checkbox') { if (el.value === v) el.checked = true } else el.value = v
+  const draft = JSON.parse(localStorage.getItem(key) || '[]')
+  // Saved on this reopened page: put it back exactly, unchecked options and erased text included.
+  const exact = draft.some(([k, v]) => mark.length && k === mark[0][0] && v === mark[0][1])
+  if (exact) {
+    for (let i = 0; i < total; i++) {
+      for (const el of f.querySelectorAll('[name="q' + i + '"]')) {
+        if (el.type === 'radio' || el.type === 'checkbox') el.checked = draft.some(([k, v]) => k === el.name && v === el.value)
+      }
+    }
+  }
+  for (const [k, v] of draft) {
+    const fields = [...f.querySelectorAll('[name="' + k + '"]')]
+    // Otherwise a choice that was sent before stays: adding the draft's checks would mix the two.
+    const sentChoice = fields.some(el => el.defaultChecked)
+    for (const el of fields) {
+      if (el.type === 'radio' || el.type === 'checkbox') { if (!exact && !sentChoice && el.value === v) el.checked = true } else if (v || exact) {
+        el.value = v
+        // Another text was sent before: show it too, so neither is lost without a word.
+        const box = document.getElementById('before' + k.slice(1))
+        if (box && el.defaultValue && v.replace(/\\r\\n?/g, '\\n').trim() !== el.defaultValue.replace(/\\r\\n?/g, '\\n').trim()) {
+          box.hidden = false
+          box.querySelector('button').addEventListener('click', () => {
+            if (!confirm('להחליף את מה שכתוב עכשיו במה שהוגש קודם?')) return
+            el.value = el.defaultValue
+            printCopy(el)
+            box.hidden = true
+            save()
+          })
+        }
+      }
     }
   }
 } catch (e) {}
 // Each typed answer is copied next to its box, for printing.
 for (const box of f.querySelectorAll('textarea')) {
-  const copy = () => {
-    box.nextElementSibling.textContent = box.value
-    box.parentNode.classList.toggle('typed', !!box.value.trim())
-  }
-  box.addEventListener('input', copy)
-  copy()
+  box.addEventListener('input', () => printCopy(box))
+  printCopy(box)
 }
-const save = () => localStorage.setItem(key, JSON.stringify([...new FormData(f)]))
+const save = () => localStorage.setItem(key, JSON.stringify([...new FormData(f), ...mark]))
 f.addEventListener('input', save)
 ${PHOTO_SCRIPT}
 f.addEventListener('submit', e => {
@@ -559,6 +609,8 @@ f.addEventListener('submit', e => {
     e.preventDefault()
     return alert('יש תמונה שעוד לא נשמרה. כדאי לחכות רגע, או ללחוץ על "לנסות שוב".')
   }
+  // The draft holds what is sent, so the result page can tell whether it arrived.
+  try { save() } catch (e) {}
   const left = total - names().size - photoSlots.filter(s => s.dataset.state === 'saved').length
   const msg = (left ? 'נשארו ' + left + ' שאלות בלי תשובה. ' : '') + 'להגיש? אחרי ההגשה אי אפשר לשנות.'
   if (!confirm(msg)) return e.preventDefault()
@@ -567,15 +619,60 @@ f.addEventListener('submit', e => {
 </script>`)
 }
 
+// A second try at a missed choice question, for practice: checked on the page, nothing is sent or stored.
+// The answer is visible until this script hides it, so it is never lost. ES5, for the children's old tablets.
+const PRACTICE_SCRIPT = `
+;[].forEach.call(document.querySelectorAll('.practice'), function (box) {
+  var card = box.parentNode, status = card.querySelector('.try-status'), answer = card.querySelector('.answer')
+  function show(text) {
+    box.hidden = true
+    answer.hidden = false
+    status.textContent = text
+    answer.focus()
+  }
+  box.querySelector('.check').addEventListener('click', function () {
+    var picked = [].filter.call(box.querySelectorAll('input'), function (el) { return el.checked })
+      .map(function (el) { return el.value }).join()
+    if (!picked) status.textContent = 'קודם בוחרים תשובה'
+    else if (picked === box.getAttribute('data-right')) show('✓ נכון! (בתרגול)')
+    else status.textContent = '✗ עוד לא. אפשר לנסות שוב, או להראות את התשובה'
+  })
+  box.querySelector('.reveal').addEventListener('click', function () { show('') })
+  box.addEventListener('change', function () { status.textContent = '' })
+  answer.hidden = true
+  box.hidden = false
+})`
+
+// The answer (the marked options and the explanation) wrapped so that the script can hold it back.
+function practice(q, i, picked, answer) {
+  const kind = q.type === 'single' ? 'radio' : 'checkbox'
+  const right = [q.correct].flat().sort((x, y) => x - y)
+  return `<div class="practice" data-right="${right.join()}" hidden>
+<fieldset><legend>אפשר לנסות שוב. זה רק לתרגול, הציון לא משתנה</legend>
+${q.type === 'multi' ? '<p class="hint">אפשר לסמן יותר מתשובה אחת</p>' : ''}
+${q.options.map((o, j) => `<label class="opt"><input type="${kind}" name="try${i}" value="${j}" autocomplete="off"><span class="bidi">${show(o)}</span>${picked.has(j) ? '<span class="meta" style="flex:none">הבחירה הקודמת</span>' : ''}</label>`).join('')}
+</fieldset>
+<div class="actions">
+  <button type="button" class="check">בדיקה</button>
+  <button type="button" class="ghost reveal">להראות את התשובה</button>
+</div>
+</div>
+<p class="try-status" role="status"></p>
+<div class="answer" tabindex="-1">${answer}</div>`
+}
+
 const verdict = s => s === null ? ['mid', '⏳ ממתין לבדיקה'] : s === 1 ? ['ok', '✓ נכון'] : s === 0 ? ['bad', '✗ לא נכון'] : ['mid', '◐ נכון חלקית']
 
-export function result(a) {
+// posted: the answers of a send that found the homework already submitted.
+export function result(a, posted) {
+  const late = posted ? lateAnswers(a, posted) : ''
+  let practising = false
   const question = (q, i) => {
     const r = a.results[i], ans = a.answers[i]
     const [cls, label] = r.unreadable ? ['mid', '📷 צריך לצלם שוב'] : verdict(r.score)
     // A parent's correction replaces what explained the old score: the grader's feedback and the answer key.
     const fix = r.correction
-    let body
+    let body, picked
     if (r.unreadable) {
       body = `${r.feedback ? `<p class="bidi">${show(r.feedback)}</p>` : ''}
 ${photoSlot(a, i, { src: true, busy: 'בודקים את התמונה…', reload: true })}`
@@ -584,7 +681,7 @@ ${photoSlot(a, i, { src: true, busy: 'בודקים את התמונה…', reload
 ${r.feedback && !fix ? `<p class="bidi">${show(r.feedback)}</p>` : ''}
 ${r.score !== null && r.score < 1 ? `<p class="meta">תשובה לדוגמה:</p><p class="bidi">${show(q.answer)}</p>` : ''}`
     } else {
-      const picked = new Set(q.type === 'single' ? [ans] : ans)
+      picked = new Set(q.type === 'single' ? [ans] : ans)
       const right = new Set(fix ? [] : q.type === 'single' ? [q.correct] : q.correct)
       body = q.options.map((o, j) => {
         const state = right.has(j) ? 'right' : picked.has(j) && !fix ? 'wrong' : ''
@@ -593,21 +690,81 @@ ${r.score !== null && r.score < 1 ? `<p class="meta">תשובה לדוגמה:</p
       }).join('')
     }
     const corrected = fix ? `<p class="meta">✏️ הורה תיקן את הציון</p>${fix.note ? `<p class="bidi">${show(fix.note)}</p>` : ''}` : ''
-    return `<div class="card q">${qtext(q, i, 'div')}<div class="verdict ${cls}">${label}</div>${corrected}${body}</div>`
+    // Not while a grade can still change (a photo may yet be retaken), and not after a correction, which may
+    // be of a wrong answer key that the explanation repeats.
+    const why = q.explanation && !fix && r.score !== null ? `<p class="meta">הסבר:</p><p class="bidi why">${show(q.explanation)}</p>` : ''
+    let answer = body + why
+    if (!written(q) && !fix && r.score < 1) {
+      practising = true
+      answer = practice(q, i, picked, answer)
+    }
+    return `<div class="card q">${qtext(q, i, 'div')}<div class="verdict ${cls}">${label}</div>${corrected}${answer}</div>`
   }
   const waiting = a.results.filter(gradable).length
   const unreadable = a.results.filter(r => r.unreadable).length
   const retakeOnly = unreadable && !waiting
   const partial = provisional(a)
+  const cards = a.questions.map(question).join('')
   return page(a.title, `${header(a)}
 <div class="score">
   ${a.score === null ? `<span class="num mid">${retakeOnly ? '📷' : '⏳'}</span>` : `<span class="num ${partial ? 'mid' : tone(a.score)}">${a.score}</span>`}
   <div><strong>${partial ? 'ציון זמני · לא סופי' : a.score !== null ? 'הציון שלך' : retakeOnly ? 'צריך לצלם שוב' : 'התשובות בבדיקה'}</strong><br>
   <span class="meta">הוגש ${day(a.submitted_at)}${waiting && a.score !== null ? ` · ${waiting} שאלות עוד בבדיקה, הציון יתעדכן` : ''}${unreadable ? ' · הציון לא סופי · צריך לצלם שוב' : ''}</span></div>
 </div>
-${a.questions.map(question).join('')}
+<div class="card noprint" id="unsent"${posted ? '' : ' hidden'}>
+<p class="err" role="alert">שיעורי הבית כבר הוגשו, ומה שנכתב כאן לא נשלח. <span id="kept"></span> אפשר לבקש מהורה לפתוח את העבודה מחדש.</p>
+<div id="written">${late}</div>
+</div>
+${cards}
 <div class="actions noprint"><button type="button" class="ghost" onclick="print()">🖨 הדפסה</button></div>
-<script>localStorage.removeItem('draft:${a.id}')${unreadable ? PHOTO_SCRIPT : ''}</script>`)
+<script>${draftScript(a, !!late)}${unreadable ? PHOTO_SCRIPT : ''}</script>${practising ? `\n<script>${PRACTICE_SCRIPT}</script>` : ''}`)
+}
+
+// JSON inside <script>: "</script>" in an answer must not end the script.
+const scriptJson = v => JSON.stringify(v).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
+
+// What a send that came too late held. The photos are not part of it.
+const lateAnswers = (a, posted) => a.questions.map((q, i) => {
+  if (q.type === 'photo') return ''
+  const text = q.type === 'text' ? show(posted[i]) : [].concat(posted[i] ?? []).map(j => show(q.options[j])).join(', ')
+  return text ? `<p class="meta">שאלה ${i + 1}</p><p class="mine bidi">${text}</p>` : ''
+}).join('')
+
+// The draft on this device is removed only when it holds nothing that was not sent. Otherwise it is
+// kept and shown.
+function draftScript(a, filled) {
+  const asked = {}, sent = []
+  a.questions.forEach((q, i) => {
+    if (q.type === 'photo') return
+    asked[`q${i}`] = [i + 1, q.options ? q.options.map(o => showPlain(o)) : null]
+    for (const v of [].concat(a.answers[i] ?? [])) sent.push([`q${i}`, String(v)])
+  })
+  return `
+{
+try {
+  const key = 'draft:${a.id}', asked = ${scriptJson(asked)}
+  const clean = pairs => pairs.filter(p => asked[p[0]] && typeof p[1] === 'string')
+    .map(p => [p[0], p[1].replace(/\\r\\n?/g, '\\n').trim()]).filter(p => p[1])
+  const same = pairs => JSON.stringify(pairs.map(p => JSON.stringify(p)).sort())
+  const draft = clean(JSON.parse(localStorage.getItem(key) || '[]'))
+  if (!draft.length || same(draft) === same(clean(${scriptJson(sent)}))) localStorage.removeItem(key)
+  else {
+    document.getElementById('unsent').hidden = false
+    document.getElementById('kept').textContent = 'הוא נשמר במכשיר הזה.'
+    const add = (cls, text) => document.getElementById('written').appendChild(Object.assign(document.createElement('p'), { className: cls, textContent: text }))
+    if (!${filled}) {
+      for (const name in asked) {
+        const number = asked[name][0], options = asked[name][1]
+        const values = draft.filter(p => p[0] === name).map(p => (options ? options[p[1]] : p[1]))
+        if (!values.length) continue
+        add('meta', 'שאלה ' + number)
+        add('mine bidi', values.join(', '))
+      }
+    }
+  }
+} catch (e) {}
+}
+`
 }
 
 // Returns one or more messages, each under Telegram's 4096-character limit.
