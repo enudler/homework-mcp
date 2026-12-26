@@ -255,6 +255,7 @@ fieldset{border:0;margin:0;padding:0;min-width:0}
 .verdict{font-weight:700;margin-bottom:.4rem}
 .verdict.ok,.verdict.mid,.verdict.bad{background:none}
 .mine{background:var(--bg);border-radius:10px;padding:.5rem .7rem;margin:.4rem 0}
+.why{overflow-wrap:anywhere}
 .err{color:var(--bad);font-weight:600}
 .login{max-width:24rem;margin:12vh auto 0;text-align:center}
 .login form{display:grid;gap:.8rem;margin-top:1.2rem}
@@ -512,7 +513,10 @@ ${r.score !== null && r.score < 1 ? `<p class="meta">תשובה לדוגמה:</p
       }).join('')
     }
     const corrected = fix ? `<p class="meta">✏️ הורה תיקן את הציון</p>${fix.note ? `<p class="bidi">${show(fix.note)}</p>` : ''}` : ''
-    return `<div class="card q">${qtext(q, i, 'div')}<div class="verdict ${cls}">${label}</div>${corrected}${body}</div>`
+    // Not while a grade can still change (a photo may yet be retaken), and not after a correction, which may
+    // be of a wrong answer key that the explanation repeats.
+    const why = q.explanation && !fix && r.score !== null ? `<p class="meta">הסבר:</p><p class="bidi why">${show(q.explanation)}</p>` : ''
+    return `<div class="card q">${qtext(q, i, 'div')}<div class="verdict ${cls}">${label}</div>${corrected}${body}${why}</div>`
   }
   const waiting = a.results.filter(gradable).length
   const unreadable = a.results.filter(r => r.unreadable).length

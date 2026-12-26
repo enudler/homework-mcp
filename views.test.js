@@ -161,6 +161,42 @@ test("a parent's note on a correction is isolated and escaped", () => {
   assert.ok(result(a).includes(`<p class="bidi">&lt;b&gt; כי ${bdi('12 - 5 = 7')}</p>`))
 })
 
+const single = { type: 'single', q: 'q', options: ['a', 'b', 'c'], correct: 0, points: 1 }
+const multi = { type: 'multi', q: 'q', options: ['a', 'b', 'c'], correct: [2, 0], points: 1 }
+// One question on a result page, with what the child answered and how it was graded.
+const graded = (question, answer, res, explanation = 'MARK') =>
+  result(make({ questions: [{ ...question, ...(explanation && { explanation }) }], answers: [answer], results: [res] }))
+const why = '<p class="meta">הסבר:</p><p class="bidi why">MARK</p>'
+
+test('the explanation shows once the answer has its grade', () => {
+  const text = { type: 'text', q: 'q', answer: 'a', points: 1 }
+  for (const html of [
+    graded(single, 0, { score: 1 }), graded(single, 1, { score: 0 }), graded(multi, [0], { score: 0.5 }),
+    graded(text, 'x', { score: 0.5, feedback: 'f' }), graded({ ...text, type: 'photo' }, '📷 תמונה', { score: 1 }),
+  ]) assert.ok(html.includes(why))
+})
+
+test('no explanation while an answer waits, for an unreadable photo, or after a correction', () => {
+  const photo = { type: 'photo', q: 'q', answer: 'a', points: 1 }
+  for (const html of [
+    graded({ ...photo, type: 'text' }, 'x', { score: null }),
+    graded(photo, '📷 תמונה', { score: null }),
+    graded(photo, '📷 תמונה', { score: null, unreadable: true }),
+    graded(single, 1, { score: 0, correction: { original: 0 } }),
+    graded(photo, '📷 תמונה', { score: 1, correction: { original: 0 } }),
+  ]) assert.ok(!html.includes('MARK') && !html.includes('הסבר'))
+})
+
+test('a question without an explanation has no empty part', () => {
+  for (const html of [graded(single, 1, { score: 0 }, ''), graded(single, 0, { score: 1 }, '')]) {
+    assert.ok(!html.includes('הסבר') && !html.includes('undefined') && !html.includes('class="bidi why"'))
+  }
+})
+
+test('the explanation is escaped and its arithmetic isolated', () => {
+  assert.ok(graded(single, 0, { score: 1 }, '<b> כי 12 - 5 = 7').includes(`<p class="bidi why">&lt;b&gt; כי ${bdi('12 - 5 = 7')}</p>`))
+})
+
 test('5,000 characters of anything the tokenizer accepts are quick', () => {
   const units = [
     '1', '.', ',', ' ', '\t', '\u00a0', '\n', '(', ')', '[', ']', '+', '-', '−', '–', '×', '÷', '*', '·', '/', ':', '=', '≠', '<', '>', '^', '±',

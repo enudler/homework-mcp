@@ -429,6 +429,34 @@ test('without createImageBitmap or toBlob the photo is shrunk another way, and w
   assert.match(offline.slot.parts['.status'].textContent, /התמונה לא נשמרה/)
 })
 
+test('an explanation is nowhere in a page before the homework is sent', async () => {
+  const marker = 'MARKER-7Q'
+  const questions = [
+    { type: 'single', q: 'q', options: ['a', 'b'], correct: 0 },
+    { type: 'multi', q: 'q', options: ['a', 'b'], correct: [0] },
+    { type: 'text', q: 'q', answer: 'a' },
+    { type: 'photo', q: 'q', answer: 'a' },
+  ].map(q => ({ ...q, explanation: marker }))
+  const { id } = await tool('create_assignment', { kid: 'noam', title: 't', subject: 's', questions })
+  const host = 'noam.example.com'
+  const cookie = await login(host)
+  const page = async path => (await call(path, { host, headers: { cookie } })).text()
+  assert.equal(await upload(`/a/${id}/photo/3`, cookie, JPEG, {}, host), 204)
+  for (const path of [`/a/${id}`, '/']) assert.ok(!(await page(path)).includes(marker), path)
+
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ choices: [{ message: { content: '[{"i":2,"score":1},{"i":3,"score":1}]' } }] }) })
+  process.env.OPENROUTER_API_KEY = 'test'
+  try {
+    await call(`/a/${id}`, { method: 'POST', host, headers: { cookie }, body: new URLSearchParams({ q0: '1', q2: 'x' }) })
+    assert.equal((await page(`/a/${id}`)).split(marker).length - 1, 4)
+    assert.ok(!(await page('/')).includes(marker))
+  } finally {
+    globalThis.fetch = realFetch
+    delete process.env.OPENROUTER_API_KEY
+  }
+})
+
 test('create_assignment asks for an explanation, and get_assignment returns it', async () => {
   const { result } = await (await mcp({ method: 'tools/list' })).json()
   const create = result.tools.find(t => t.name === 'create_assignment')
