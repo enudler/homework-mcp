@@ -33,6 +33,11 @@ CREATE TABLE IF NOT EXISTS assignments (
 CREATE TABLE IF NOT EXISTS usage (at INTEGER NOT NULL, kid TEXT NOT NULL, model TEXT, prompt_tokens INTEGER, completion_tokens INTEGER, cost REAL);
 CREATE TABLE IF NOT EXISTS photos (id TEXT NOT NULL, i INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (id, i));
 CREATE INDEX IF NOT EXISTS assignments_kid ON assignments (kid, created_at);
+-- Automatic grading rounds of a homework: n of them in the 24 hours from day_start.
+CREATE TABLE IF NOT EXISTS grading_retries (id TEXT PRIMARY KEY, day_start INTEGER NOT NULL, n INTEGER NOT NULL, last_at INTEGER NOT NULL);
+-- Telegram reports not delivered yet. sending = 1: a send was started and its outcome is not known.
+CREATE TABLE IF NOT EXISTS reports (id TEXT PRIMARY KEY, state INTEGER NOT NULL, parts TEXT, next_part INTEGER NOT NULL DEFAULT 0,
+  tries INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, sending INTEGER NOT NULL DEFAULT 0);
 `)
 
 const parse = row => row && {
@@ -131,11 +136,11 @@ async function gradeText(a, idxs) {
   return parseGrades(data.choices[0].message.content, idxs, photoIdxs)
 }
 
-const RETRY_GAP_MS = 2 * 60_000
 // Long homework is graded in groups, so that each reply fits in max_tokens. Why 4: about 235 tokens
 // per answer were measured, so a full group stays near half the limit.
 const GROUP_SIZE = 4
-const lastTry = new Map()
+// Minutes to wait before each automatic round. Their number is the limit of rounds per homework in 24 hours.
+const RETRY_GAPS_MIN = [2, 10, 30, 90, 240, 480]
 
 // What is known before the grader answers: choice questions are graded, written answers wait, empty ones score 0.
 const initialResults = a => a.questions.map((q, i) =>
@@ -144,10 +149,29 @@ const initialResults = a => a.questions.map((q, i) =>
 // Answers being graded right now, as "id:i": the same answer is never sent twice at once.
 const inFlight = new Set()
 
-// Also called when a result page is opened with text answers still ungraded, so a grader outage heals itself.
+// Whether there is anything to send, so that no retry is used up for nothing.
+const needsGrading = a => !!a.submitted_at && (!a.results || a.results.some((r, i) => gradable(r) && !inFlight.has(`${a.id}:${i}`)))
+
+// Whether an automatic round may start now, and records it: before the grader is called, so that a
+// crash loop cannot overspend. Kept in the database, so a restart does not reset the limit.
+function claimRetry(id) {
+  const now = Date.now()
+  let row = db.prepare('SELECT day_start, n, last_at FROM grading_retries WHERE id = ?').get(id)
+  if (row) {
+    if (now - row.day_start >= 86_400_000) row = { ...row, day_start: now, n: 0 }
+    if (row.n >= RETRY_GAPS_MIN.length || now - row.last_at <= RETRY_GAPS_MIN[row.n] * 60_000) return false
+  }
+  db.prepare('INSERT OR REPLACE INTO grading_retries (id, day_start, n, last_at) VALUES (?, ?, ?, ?)')
+    .run(id, row?.day_start ?? now, (row?.n ?? 0) + 1, now)
+  return true
+}
+
+// Called on submit, on a photo retake, and by sweep() and the result page while answers wait, so a grader outage heals itself.
 // Several calls for one assignment may overlap, so each one writes only the grades it received itself.
 async function grade(a, only) {
-  lastTry.set(a.id, Date.now())
+  // Every round delays the next automatic one; only claimRetry counts towards the limit.
+  db.prepare('INSERT INTO grading_retries (id, day_start, n, last_at) VALUES (?, ?, 0, ?) ON CONFLICT(id) DO UPDATE SET last_at = excluded.last_at')
+    .run(a.id, Date.now(), Date.now())
   const results = a.results ?? initialResults(a)
   // The result page needs results while the grader is still answering.
   if (!a.results) db.prepare('UPDATE assignments SET results = ? WHERE id = ? AND results IS NULL').run(JSON.stringify(results), a.id)
@@ -179,33 +203,110 @@ async function grade(a, only) {
   }))
   if (errors.length) {
     const message = errors.find(m => m.includes(' 402')) ?? errors[0]
-    alertParent(`⚠️ בדיקת התשובות של ${KIDS[a.kid]} נכשלה${message.includes(' 402') ? ': נגמר הקרדיט ב-OpenRouter' : ''}.\nהתשובות נשמרו וייבדקו כשהדף ייפתח שוב.\n${message.slice(0, 150)}`)
+    alertParent(`⚠️ בדיקת התשובות של ${KIDS[a.kid]} נכשלה${message.includes(' 402') ? ': נגמר הקרדיט ב-OpenRouter' : ''}.\nהתשובות נשמרו וייבדקו שוב אוטומטית.\n${message.slice(0, 150)}`)
   }
   const saved = save()
   if (!saved) return
   const { row, pending } = saved
-  if (!pending) lastTry.delete(a.id)
+  if (!pending) db.prepare('DELETE FROM grading_retries WHERE id = ?').run(a.id)
   // While another call is still grading this assignment, the report is left to it.
   if (![...inFlight].some(k => k.startsWith(`${a.id}:`))) notify(row, pending)
   return row
 }
 
-// notified: 0 = nothing sent, 1 = sent with open questions still ungraded, 2 = final score sent.
+// ---- Telegram
+
+const telegramReady = () => !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID)
+// Errors that happen before anything reaches Telegram.
+const NOT_SENT = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT'])
+// Minutes to wait after each failed send; the failure after the last wait gives up.
+const SEND_GAPS_MIN = [1, 5, 30, 120]
+const MAX_SENDS = SEND_GAPS_MIN.length + 1
+
+// assignments.notified is the highest report delivered: 0 = none, 1 = with open questions still
+// ungraded, 2 = the final score. reports holds what is still to be sent.
 function notify(a, pending) {
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return
+  if (!telegramReady()) return
   const state = pending ? 1 : 2
-  if (db.prepare('UPDATE assignments SET notified = ? WHERE id = ? AND notified < ?').run(state, a.id, state).changes !== 1) return
-  view.telegramText(KIDS[a.kid], a, urlFor(a)).reduce((sent, text) => sent.then(() => telegram(text)), Promise.resolve())
+  if (a.notified >= state) return
+  // A higher state replaces whatever is queued; the same state never starts over.
+  db.prepare(`INSERT INTO reports (id, state) VALUES (?, ?)
+    ON CONFLICT(id) DO UPDATE SET state = excluded.state, parts = NULL, next_part = 0, tries = 0, next_at = 0, sending = 0
+    WHERE excluded.state > reports.state`).run(a.id, state)
+  deliver(a.id)
 }
 
-function telegram(text) {
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return
-  return fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
-    method: 'POST',
-    signal: AbortSignal.timeout(15_000),
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text }),
-  }).then(r => r.ok || console.error('telegram', r.status), e => console.error('telegram', e.name))
+// Reports being delivered right now: the same one is never sent twice at once.
+const delivering = new Set()
+
+async function deliver(id) {
+  if (delivering.has(id) || !telegramReady()) return
+  delivering.add(id)
+  try {
+    // Read again after every send: a final report may have replaced a partial one meanwhile.
+    for (;;) {
+      const report = db.prepare('SELECT * FROM reports WHERE id = ? AND sending = 0 AND tries < ? AND next_at <= ?').get(id, MAX_SENDS, Date.now())
+      if (!report) return
+      const drop = () => db.prepare('DELETE FROM reports WHERE id = ?').run(id)
+      const a = parse(db.prepare('SELECT * FROM assignments WHERE id = ?').get(id))
+      if (!a || !KIDS[a.kid]) {
+        drop()
+        return
+      }
+      let { state, next_part: part } = report
+      let parts = JSON.parse(report.parts)
+      // Until the first message is delivered the text is rebuilt, so that it has a parent's later
+      // correction. After that it is kept, so that a retry neither repeats nor splits it differently.
+      if (!part) {
+        state = pendingCount(a) ? 1 : 2
+        if (a.notified >= state) {
+          drop()
+          return
+        }
+        parts = view.telegramText(KIDS[a.kid], a, urlFor(a))
+      }
+      // Marked before the send: after a crash in the middle it may have arrived, so it is not sent again.
+      db.prepare('UPDATE reports SET state = ?, parts = ?, sending = 1 WHERE id = ?').run(state, JSON.stringify(parts), id)
+      const outcome = await telegram(parts[part])
+      // Everything below names the state, so a newer report that replaced this one is left alone.
+      if (outcome === 'sent' && part === parts.length - 1) {
+        db.prepare('UPDATE assignments SET notified = ? WHERE id = ? AND notified < ?').run(state, id, state)
+        db.prepare('DELETE FROM reports WHERE id = ? AND state = ?').run(id, state)
+      } else if (outcome === 'sent') {
+        db.prepare('UPDATE reports SET next_part = ?, tries = 0, sending = 0 WHERE id = ? AND state = ?').run(part + 1, id, state)
+      } else if (outcome === 'failed') {
+        const tries = report.tries + 1
+        db.prepare('UPDATE reports SET tries = ?, next_at = ?, sending = 0 WHERE id = ? AND state = ?')
+          .run(tries, Date.now() + (SEND_GAPS_MIN[tries - 1] ?? 0) * 60_000, id, state)
+        if (tries >= MAX_SENDS) console.error(`report ${id} given up after ${tries} failed sends`)
+      } else {
+        console.error(`report ${id} may or may not have arrived, so it is not sent again`)
+      }
+    }
+  } catch (e) {
+    console.error(`report ${id}:`, e)
+  } finally {
+    delivering.delete(id)
+  }
+}
+
+// 'sent', 'failed' (certainly not delivered) or 'unknown'. Never rejects.
+async function telegram(text) {
+  if (!telegramReady()) return 'failed'
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(15_000),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text }),
+    })
+    if (r.ok) return 'sent'
+    console.error('telegram', r.status)
+    return 'failed'
+  } catch (e) {
+    console.error('telegram', e.name, e.cause?.code ?? '')
+    return NOT_SENT.has(e.cause?.code) ? 'failed' : 'unknown'
+  }
 }
 
 let lastAlert = 0
@@ -213,6 +314,36 @@ function alertParent(text) {
   if (Date.now() - lastAlert < 3600_000) return
   lastAlert = Date.now()
   telegram(text)
+}
+
+// ---- background work
+
+let sweeping = false
+
+// Grades waiting answers and resends reports, so that neither needs anyone to open a page.
+export async function sweep() {
+  if (sweeping) return
+  sweeping = true
+  try {
+    const waiting = db.prepare(`SELECT id, kid FROM assignments
+      WHERE submitted_at IS NOT NULL AND (results IS NULL OR results LIKE '%"score":null%') ORDER BY submitted_at`).all()
+    // One homework at a time, and one that fails does not stop the others.
+    for (const { id, kid } of waiting) {
+      if (!KIDS[kid]) continue
+      try {
+        // Read just before grading: it may have changed or been deleted during an earlier one.
+        const a = getAssignment(id, kid)
+        if (a && needsGrading(a) && claimRetry(id)) await grade(a)
+      } catch (e) {
+        console.error(`sweep ${id}:`, e)
+      }
+    }
+    for (const { id } of db.prepare('SELECT id FROM reports WHERE sending = 0 AND tries < ? AND next_at <= ?').all(MAX_SENDS, Date.now())) {
+      await deliver(id)
+    }
+  } finally {
+    sweeping = false
+  }
 }
 
 // ---- MCP (stateless Streamable HTTP, JSON responses only)
@@ -362,7 +493,7 @@ const TOOLS = {
     inputSchema: { type: 'object', required: ['id'], properties: { id: { type: 'string' } } },
     run({ id }) {
       if (!db.prepare('DELETE FROM assignments WHERE id = ?').run(id).changes) throw new Error('assignment not found')
-      db.prepare('DELETE FROM photos WHERE id = ?').run(id)
+      for (const table of ['photos', 'grading_retries', 'reports']) db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(id)
       return { deleted: id }
     },
   },
@@ -618,8 +749,7 @@ async function route(req, res) {
     return redirect(res, path)
   }
   if (!a.submitted_at) return html(res, view.assignment(a, savedPhotos(a.id)))
-  const waiting = a.results?.some(gradable)
-  if ((!a.results || waiting) && Date.now() - (lastTry.get(a.id) ?? 0) > RETRY_GAP_MS) a = await grade(a)
+  if (needsGrading(a) && claimRetry(a.id)) a = await grade(a)
   // Deleted while it was being graded.
   if (!a) return send(res, 404, 'not found')
   return html(res, view.result(a))
@@ -637,5 +767,8 @@ export async function handler(req, res) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   purgePhotos()
   setInterval(purgePhotos, 86_400_000).unref()
+  const tick = () => sweep().catch(e => console.error('sweep', e))
+  tick()
+  setInterval(tick, 60_000).unref()
   http.createServer(handler).listen(env.PORT ?? 3000, () => console.log(`homework listening on ${env.PORT ?? 3000}`))
 }

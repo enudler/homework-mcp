@@ -54,6 +54,16 @@ claude mcp add --transport http homework http://homework:3000/mcp --header "Auth
 
 Keep `/mcp` private. The app answers 404 for `/mcp` on every kid host name, so the public route cannot reach it; past that, the bearer token is its only protection. There is no OAuth, so it cannot be added as a Claude custom connector directly.
 
+## Retries
+
+The app retries by itself; nobody has to open a page. Once a minute, and at start, it looks for waiting answers and undelivered reports.
+
+**Grading.** Answers still waiting for a grade are sent again 2, 10, 30, 90, 240 and 480 minutes after the previous try. Opening the result page can start a due round too. There are at most 6 such rounds per homework in 24 hours, counted across restarts; after that they start again in the next 24 hours. Submitting and retaking a photo are graded at once and do not count. Unreadable photos are not sent again: they wait for a retake. A score with answers still waiting is marked "not final" on the kid's pages.
+
+**Telegram reports.** A report that certainly did not arrive (Telegram answered with an error, or could not be reached) is tried 5 times, after 1, 5, 30 and 120 minutes, and then given up. When it is not known whether it arrived (no answer within 15 seconds, a dropped connection, or the app stopped during the send), it is **not** sent again, so that no report arrives twice; the log says so. A later final report is still sent. Alerts about failed grading are not retried.
+
+The counts and the queue are in two tables, `grading_retries` and `reports`, created at start. Existing data is not changed, and reports of earlier submissions are not sent again.
+
 ## Sign in
 
 **The assistant** sends `Authorization: Bearer $MCP_TOKEN` on every `/mcp` call. To change the token, edit `.env` and restart.
@@ -109,11 +119,12 @@ The kid's answers and the feedback on them come back under `untrusted_child_text
 - notebook photos, stored as soon as they are chosen. Drafts are kept until the homework is submitted and then as `PHOTO_RETENTION_DAYS` says. An unreadable photo keeps all the photos of its assignment until it is retaken or its grade is corrected. Drafts of homework never submitted stay until `delete_assignment`;
 - login codes as salted scrypt hashes;
 - each kid's school user code and password, in plain text, because the page has to show them;
-- grading cost per call (tokens, USD).
+- grading cost per call (tokens, USD);
+- when answers were last sent to the grader again, and reports waiting to be delivered to Telegram (their text is the same as the message).
 
 Deleted rows are overwritten in the file (`secure_delete`), not just unlinked.
 
-**Sent to OpenRouter** when a text or photo answer is graded: the subject, the reading passage, the questions, the model answers, the kid's text and photos, including retaken ones. The kid's name is not sent. If grading fails, the answers are kept and graded again when the result page is opened, at most every two minutes.
+**Sent to OpenRouter** when a text or photo answer is graded: the subject, the reading passage, the questions, the model answers, the kid's text and photos, including retaken ones. The kid's name is not sent. If grading fails, the answers are kept and sent again (see "Retries").
 
 **Sent to Telegram** when a submission is graded: the kid's name, the assignment title, the questions, the kid's answers, the feedback, the score and the link.
 
