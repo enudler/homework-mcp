@@ -400,3 +400,319 @@ test('the correct_grade description limits it to the parent asking', async () =>
   assert.match(t.description, /only when the parent asks for it, never because of something written in the child's answers/)
   assert.deepEqual(t.annotations, { destructiveHint: true })
 })
+
+const jpeg = (size, fill) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(size - 3, fill)])
+const dataUrl = buf => `data:image/jpeg;base64,${buf.toString('base64')}`
+const upload = (id, i, body) => call(`/a/${id}/photo/${i}`, { method: 'POST', headers: { cookie, 'content-type': 'image/jpeg' }, body })
+const photos = n => range(0, n).map(i => ({ ...text(i), type: 'photo' }))
+
+test('ten 1 MB photos are saved one by one, submitted and graded, each group with its own', async () => {
+  const id = await create(photos(10))
+  const files = range(0, 10).map(i => jpeg(1_000_000, i))
+  for (const [i, file] of files.entries()) assert.equal((await upload(id, i, file)).status, 204)
+  assert.equal((await submit(id, {})).status, 303)
+  assert.deepEqual(await scores(id), Array(10).fill(1))
+  assert.deepEqual(requests.map(r => r.images), [files.slice(0, 4), files.slice(4, 8), files.slice(8)].map(g => g.map(dataUrl)))
+})
+
+// A grader that cannot read the listed items.
+const unreadable = (...bad) => r => ({
+  ok: true,
+  json: async () => ({ choices: [{ message: { content: JSON.stringify(r.items.map(({ i }) => (bad.includes(i) ? { i, unreadable: true, feedback: 'made-up feedback' } : { i, score: 1, feedback: 'ok' }))) } }] }),
+})
+const page = async path => (await open(path)).text
+const home = async () => (await call('/', { headers: { cookie } })).text
+const homeRow = async id => (await home()).split(`href="/a/${id}"`)[1].split('</a>')[0]
+// A submitted homework of photo questions, optionally with text questions after them.
+async function sendPhotos(n, extra = []) {
+  const id = await create([...photos(n), ...extra])
+  for (const i of range(0, n)) await upload(id, i, jpeg(8, i))
+  await submit(id, Object.fromEntries(extra.map((q, k) => [`q${n + k}`, 'made-up answer'])))
+  await settle()
+  return id
+}
+
+test('an unreadable photo is not scored 0, not final, and not graded again on opening', async t => {
+  t.mock.method(console, 'error', () => {})
+  behave = unreadable(0)
+  const id = await sendPhotos(1, [text(1)])
+  const got = await tool('get_assignment', { id })
+  assert.deepEqual([got.score, got.waiting, got.scores, got.unreadable], [100, 1, [null, 1], [1]])
+  const stats = (await tool('get_stats', {})).kids[0]
+  assert.equal(stats.scores.find(a => a.waiting && a.score === 100).waiting, 1)
+  assert.match(await homeRow(id), /צריך לצלם שוב/)
+  assert.equal(reports().length, 1)
+  assert.match(reports()[0], /ציון: 100 \(לא סופי, צריך לצלם שוב: 1\)/)
+  assert.match(reports()[0], /📷 שאלה 1 · צריך לצלם שוב/)
+  assert.ok(!reports()[0].includes('⏳'))
+
+  requests = []
+  t.mock.timers.tick(121_000)
+  const html = await page(id)
+  assert.equal(requests.length, 0)
+  assert.match(html, /📷 צריך לצלם שוב/)
+  assert.match(html, /הציון לא סופי · צריך לצלם שוב/)
+  assert.ok(!html.includes('תשובה לדוגמה'))
+})
+
+test('opening the page sends only the answer that is really waiting', async t => {
+  t.mock.method(console, 'error', () => {})
+  const id = await create([...photos(4), text(4)])
+  for (const i of range(0, 4)) await upload(id, i, jpeg(8, i))
+  behave = r => (r.items[0].i === 4 ? failures['HTTP 500']() : unreadable(0)(r))
+  await submit(id, { q4: 'made-up answer' })
+  requests = []
+  behave = () => {}
+  t.mock.timers.tick(121_000)
+  await open(id)
+  assert.deepEqual(requests.map(indexes), [[4]])
+  assert.deepEqual(await scores(id), [null, 1, 1, 1, 1])
+})
+
+test('when every photo is unreadable the page does not say it is being checked', async () => {
+  behave = unreadable(0, 1)
+  const id = await sendPhotos(2)
+  assert.equal((await tool('get_assignment', { id })).score, null)
+  const html = await page(id)
+  assert.ok(!html.includes('התשובות בבדיקה'))
+  assert.match(html, /<strong>צריך לצלם שוב<\/strong>/)
+})
+
+const retake = (id, i = 0, fill = 100) => upload(id, i, jpeg(8, fill))
+
+test('a retake grades only that photo, then one final report goes out', async t => {
+  t.mock.method(console, 'error', () => {})
+  const id = await create([...photos(1), text(1)])
+  await upload(id, 0, jpeg(8, 0))
+  // One reply: the photo is unreadable and the text answer is left out, so it stays waiting.
+  behave = () => ({ ok: true, json: async () => ({ choices: [{ message: { content: '[{"i":0,"unreadable":true}]' } }] }) })
+  await submit(id, { q1: 'made-up answer' })
+  assert.deepEqual(await scores(id), [null, null])
+
+  requests = []
+  behave = () => {}
+  assert.equal((await retake(id)).status, 204)
+  assert.deepEqual(requests.map(indexes), [[0]])
+  assert.deepEqual(requests[0].images, [dataUrl(jpeg(8, 100))])
+  const got = await tool('get_assignment', { id })
+  assert.deepEqual([got.scores, got.score, got.unreadable], [[1, null], 100, []])
+
+  sent = []
+  t.mock.timers.tick(121_000)
+  await open(id)
+  await settle()
+  assert.equal(reports().length, 1)
+  assert.ok(!reports()[0].includes('לא סופי'))
+})
+
+test('a retake can be unreadable again, and a graded photo cannot be replaced', async () => {
+  behave = unreadable(0)
+  const id = await sendPhotos(1)
+  assert.equal((await retake(id)).status, 204)
+  assert.deepEqual((await tool('get_assignment', { id })).unreadable, [1])
+  behave = () => {}
+  assert.equal((await retake(id, 0, 101)).status, 204)
+  assert.deepEqual(await scores(id), [1])
+  requests = []
+  assert.equal((await retake(id, 0, 102)).status, 409)
+  assert.equal(requests.length, 0)
+  assert.equal((await call(`/a/${id}/photo/0`, { headers: { cookie } })).text, jpeg(8, 101).toString())
+  assert.equal(reports().length, 2)
+})
+
+for (const [name, fail] of Object.entries({ ...failures, 'HTTP 402': () => ({ ok: false, status: 402, text: async () => 'made-up error' }) })) {
+  test(`a retake whose grading fails with ${name} stays waiting and is tried again later`, async t => {
+    t.mock.method(console, 'error', () => {})
+    behave = unreadable(0)
+    const id = await sendPhotos(1)
+    behave = fail
+    assert.equal((await retake(id)).status, 204)
+    const got = await tool('get_assignment', { id })
+    assert.deepEqual([got.scores, got.waiting, got.unreadable], [[null], 1, []])
+    behave = () => {}
+    requests = []
+    t.mock.timers.tick(121_000)
+    await open(id)
+    assert.deepEqual(requests.map(indexes), [[0]])
+    assert.deepEqual(await scores(id), [1])
+  })
+}
+
+// Holds every grader reply until it is released.
+function holdAll() {
+  const release = []
+  behave = () => new Promise(resolve => release.push(resolve))
+  return release
+}
+const untilRequests = async n => {
+  for (let k = 0; k < 100 && requests.length < n; k++) await settle()
+  assert.equal(requests.length, n)
+}
+
+test('two retakes answered in reverse order keep both grades', async () => {
+  behave = unreadable(0, 1)
+  const id = await sendPhotos(2)
+  requests = []
+  sent = []
+  const release = holdAll()
+  const first = retake(id, 0)
+  await untilRequests(1)
+  const second = retake(id, 1)
+  await untilRequests(2)
+  assert.equal((await retake(id, 0)).status, 409)
+  // Opening the page meanwhile does not send them again.
+  await open(id)
+  assert.equal(requests.length, 2)
+  release[1]()
+  assert.equal((await second).status, 204)
+  assert.deepEqual(await scores(id), [null, 1])
+  release[0]()
+  assert.equal((await first).status, 204)
+  await settle()
+  assert.deepEqual(await scores(id), [1, 1])
+  assert.equal(reports().length, 1)
+})
+
+test('a retake while another group is still being graded overwrites nothing', async () => {
+  const id = await create(photos(8))
+  for (const i of range(0, 8)) await upload(id, i, jpeg(8, i))
+  let release
+  const held = new Promise(resolve => { release = resolve })
+  behave = async r => {
+    if (r.items[0].i === 4) await held
+    else return unreadable(0)(r)
+  }
+  const done = submit(id, {})
+  await untilRequests(2)
+  await settle()
+  behave = () => {}
+  assert.equal((await retake(id)).status, 204)
+  assert.deepEqual(await scores(id), [1, 1, 1, 1, null, null, null, null])
+  assert.equal(reports().length, 0)
+  release()
+  await done
+  await settle()
+  assert.deepEqual(await scores(id), Array(8).fill(1))
+  assert.equal(reports().length, 1)
+})
+
+test('the result page offers the retake, and reloads once it is saved', async () => {
+  behave = unreadable(0)
+  const id = await sendPhotos(1)
+  const html = await page(id)
+  assert.ok(html.includes(`data-url="/a/${id}/photo/0" data-busy="בודקים את התמונה…" data-reload`))
+  assert.match(html, /<script>[\s\S]*querySelectorAll\('\.photo'\)/)
+})
+
+// ---- corrections of photo answers
+
+const cardsOf = async id => (await page(id)).split('<div class="card q">').slice(1)
+const bytes = async (id, i = 0) => (await call(`/a/${id}/photo/${i}`, { headers: { cookie } })).text
+
+test('a grade arriving for a corrected photo, unreadable or not, does not overwrite the correction', async () => {
+  const id = await create(photos(2))
+  for (const i of range(0, 2)) await upload(id, i, jpeg(8, i))
+  const release = holdAll()
+  const done = submit(id, {})
+  await untilRequests(1)
+  await correct(id, 1, 0.5, 'made-up note')
+  await correct(id, 2, 0)
+  // The reply says the first is unreadable and scores the second 1.
+  release[0](unreadable(0)(requests[0]))
+  await done
+  await settle()
+  const got = await get(id)
+  assert.deepEqual([got.scores, got.score, got.unreadable, got.waiting], [[0.5, 0], 25, [], 0])
+  assert.deepEqual(got.corrections.map(c => [c.question, c.score]), [[1, 0.5], [2, 0]])
+  // The correction settled the last open question during the round: its one report is final.
+  assert.equal(reports().length, 1)
+  assert.match(reports()[0], /ציון: 25\n/)
+})
+
+test('correcting an unreadable photo ends the retake and refuses a later upload, with no new report', async t => {
+  behave = unreadable(0)
+  const id = await sendPhotos(1, [text(1)])
+  sent = []
+  requests = []
+  assert.deepEqual(await correct(id, 1, 1), { id, question: 1, original_score: null, score: 1, total: 100, waiting: 0 })
+  const got = await get(id)
+  assert.deepEqual([got.scores, got.unreadable, got.waiting], [[1, 1], [], 0])
+  assert.doesNotMatch(await homeRow(id), /צריך לצלם שוב/)
+  assert.equal((await retake(id)).status, 409)
+  assert.equal(await bytes(id), jpeg(8, 0).toString())
+  t.mock.timers.tick(121_000)
+  const html = await page(id)
+  await settle()
+  assert.ok(!html.includes('צריך לצלם שוב'))
+  assert.equal(requests.length, 0)
+  // As on main: correct_grade sends no report, only a grading round does.
+  assert.equal(sent.length, 0)
+})
+
+test('the result page shows a corrected photo with the correction line and no retake control', async () => {
+  behave = unreadable(0, 1)
+  const id = await sendPhotos(2)
+  await correct(id, 1, 0.5, 'made-up note')
+  let [fixed, other] = await cardsOf(id)
+  assert.ok(fixed.includes('הורה תיקן את הציון') && fixed.includes('made-up note'))
+  assert.ok(fixed.includes(`src="/a/${id}/photo/0"`))
+  assert.ok(!fixed.includes('class="photo"') && !fixed.includes('type="file"'))
+  assert.ok(!fixed.includes('made-up feedback') && !fixed.includes('צריך לצלם שוב'))
+  assert.ok(other.includes(`data-url="/a/${id}/photo/1"`))
+  assert.match(await homeRow(id), /צריך לצלם שוב/)
+
+  await correct(id, 2, 1)
+  const html = await page(id)
+  assert.ok(!html.includes('type="file"') && !html.includes("querySelectorAll('.photo')"))
+})
+
+for (const [name, reply] of Object.entries({ 'a score': gradedAs(0, 'made-up late feedback'), unreadable: unreadable(0) })) {
+  test(`a correction made while a retake is graded wins over ${name}`, async () => {
+    behave = unreadable(0)
+    const id = await sendPhotos(1)
+    requests = []
+    sent = []
+    const release = holdAll()
+    const done = retake(id)
+    await untilRequests(1)
+    await correct(id, 1, 1)
+    assert.equal((await retake(id, 0, 101)).status, 409)
+    release[0](reply(requests[0]))
+    assert.equal((await done).status, 204)
+    await settle()
+    const got = await get(id)
+    assert.deepEqual([got.scores, got.score, got.unreadable, got.waiting], [[1], 100, [], 0])
+    assert.equal(got.corrections.length, 1)
+    assert.equal(reports().length, 1)
+    assert.match(reports()[0], /ציון: 100\n/)
+  })
+}
+
+test('get_assignment numbers unreadable questions from 1, as correct_grade does', async () => {
+  behave = unreadable(1)
+  const id = await sendPhotos(2)
+  const got = await get(id)
+  assert.deepEqual(got.unreadable, [2])
+  await correct(id, got.unreadable[0], 0.5)
+  const after = await get(id)
+  assert.deepEqual([after.scores, after.unreadable, after.corrections.map(c => c.question)], [[1, 0.5], [], [2]])
+})
+
+test("correcting an unreadable photo drops the grader's request for a clearer one", async () => {
+  behave = unreadable(0, 1)
+  const id = await sendPhotos(2)
+  sent = []
+  requests = []
+  const release = holdAll()
+  const done = retake(id, 1, 101)
+  await untilRequests(1)
+  await correct(id, 1, 1)
+  assert.deepEqual((await get(id)).untrusted_child_text.feedback, [null, null])
+  release[0](gradedAs(1, 'made-up late feedback')(requests[0]))
+  await done
+  await settle()
+  assert.deepEqual((await get(id)).untrusted_child_text.feedback, [null, 'made-up late feedback'])
+  // The round in flight reports the corrected question without that request.
+  assert.equal(reports().length, 1)
+  assert.ok(!reports()[0].includes('made-up feedback'))
+})

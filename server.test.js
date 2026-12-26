@@ -1,9 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
+import vm from 'node:vm'
 
 Object.assign(process.env, { SECRET: 's'.repeat(32), MCP_TOKEN: 't'.repeat(32), KIDS: 'dana:Dana,noam:Noam,kim:Kim,lee:Lee', BASE_DOMAIN: 'example.com', DB_PATH: ':memory:' })
 const { handler } = await import('./server.js')
+const { result } = await import('./views.js')
 
 const server = http.createServer(handler).listen(0)
 test.after(() => server.close())
@@ -179,4 +181,250 @@ test('initialize answers only with a protocol version the server supports', asyn
   const answered = async protocolVersion => (await (await mcp({ method: 'initialize', params: { protocolVersion } })).json()).result.protocolVersion
   for (const v of ['2025-06-18', '2025-03-26', '2024-11-05']) assert.equal(await answered(v), v)
   for (const v of ['1999-01-01', '2099-01-01', 5, undefined]) assert.equal(await answered(v), '2025-06-18')
+})
+
+const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3])
+const photoQuestion = { type: 'photo', q: 'q', answer: 'a' }
+const upload = (path, cookie, body = JPEG, headers = {}, host = 'dana.example.com') => new Promise((resolve, reject) => {
+  const req = http.request({ port: server.address().port, path, method: 'POST', headers: { host, cookie, 'content-type': 'image/jpeg', 'content-length': body.length, ...headers } }, res => resolve(res.resume().statusCode))
+  req.on('error', reject).end(body)
+})
+const image = (path, cookie, host = 'dana.example.com') => new Promise((resolve, reject) => {
+  http.get({ port: server.address().port, path, headers: { host, cookie } }, async res => {
+    resolve({ status: res.statusCode, cache: res.headers['cache-control'], data: Buffer.concat(await res.toArray()) })
+  }).on('error', reject)
+})
+const photoHomework = async () => (await tool('create_assignment', { kid: 'dana', title: 't', subject: 's', questions: [photoQuestion, { type: 'text', q: 'q', answer: 'a' }] })).id
+
+test('a chosen photo is saved at once, served uncached, and replaced by the next one', async () => {
+  const id = await photoHomework(), path = `/a/${id}/photo/0`
+  const cookie = await login('dana.example.com')
+  const open = () => call(`/a/${id}`, { host: 'dana.example.com', headers: { cookie } })
+  assert.match((await open()).headers.get('content-security-policy'), /connect-src 'self'/)
+  assert.equal(await upload(path, cookie), 204)
+  assert.deepEqual(await image(path, cookie), { status: 200, cache: 'no-store', data: JPEG })
+  const next = Buffer.concat([JPEG, Buffer.from([9])])
+  assert.equal(await upload(path, cookie, next), 204)
+  assert.deepEqual((await image(path, cookie)).data, next)
+})
+
+test('an upload that is not a small JPEG for a photo question of the signed-in kid is refused', async () => {
+  const id = await photoHomework(), path = `/a/${id}/photo/0`
+  const cookie = await login('dana.example.com')
+  assert.equal(await upload(path, cookie, Buffer.alloc(0)), 400)
+  assert.equal(await upload(path, cookie, Buffer.from([0x89, 0x50, 0x4e, 0x47])), 400)
+  assert.equal(await upload(path, cookie, JPEG, { 'content-type': 'image/png' }), 400)
+  assert.equal(await upload(path, cookie, Buffer.concat([JPEG, Buffer.alloc(3e6)])), 413)
+  assert.equal(await upload(`/a/${id}/photo/1`, cookie), 404)
+  assert.equal(await upload(`/a/${id}/photo/7`, cookie), 404)
+  assert.equal(await upload('/a/unknown/photo/0', cookie), 404)
+  assert.equal(await upload(path, ''), 303)
+  assert.equal(await upload(path, cookie, JPEG, { origin: 'https://noam.example.com' }), 403)
+  assert.equal((await image(path, cookie)).status, 404)
+})
+
+test("another kid can neither read nor replace a photo, before or after submit", async () => {
+  const id = await photoHomework(), path = `/a/${id}/photo/0`
+  const dana = await login('dana.example.com'), noam = await login('noam.example.com')
+  const check = async () => {
+    assert.equal((await image(path, noam, 'noam.example.com')).status, 404)
+    assert.equal(await upload(path, noam, Buffer.concat([JPEG, JPEG]), {}, 'noam.example.com'), 404)
+    assert.equal(await upload(path, dana, Buffer.concat([JPEG, JPEG]), {}, 'noam.example.com'), 303)
+    assert.deepEqual((await image(path, dana)).data, JPEG)
+  }
+  assert.equal(await upload(path, dana), 204)
+  await check()
+  await call(`/a/${id}`, { method: 'POST', host: 'dana.example.com', headers: { cookie: dana }, body: new URLSearchParams() })
+  await check()
+  assert.equal(await upload(path, dana), 409)
+})
+
+// Runs the page's own inline script against just enough of a DOM.
+function runPage(html, { answer, globals = {}, canvas: fake }) {
+  const element = (extra = {}) => {
+    const on = {}
+    return { dataset: {}, textContent: '', hidden: false, disabled: false, value: '', on, addEventListener: (type, fn) => { on[type] = fn }, ...extra }
+  }
+  const slots = [...html.matchAll(/<div class="photo" data-url="([^"]+)" data-busy="([^"]+)"( data-state="saved")?( data-reload)?>/g)].map(([, url, busy, saved, reload]) => {
+    const parts = { input: element({ files: [{}] }), '.status': element(), button: element({ hidden: true }), img: element({ hidden: true }) }
+    return element({ dataset: { url, busy, ...(saved && { state: 'saved' }), ...(reload !== undefined && { reload: '' }) }, querySelector: k => parts[k], parts })
+  })
+  const typed = element({ value: 'typed answer' })
+  const form = element({ querySelectorAll: () => [] })
+  const seen = { alerts: [], confirms: [], sent: [], reloads: 0 }
+  const canvas = { getContext: () => ({ drawImage() {} }), toBlob: done => done('made-up blob'), toDataURL: () => 'data:image/jpeg;base64,x' }
+  const context = {
+    document: { getElementById: id => (id === 'f' ? form : element()), querySelectorAll: () => slots, createElement: () => fake ?? canvas },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    FormData: class { *[Symbol.iterator]() { yield ['q1', typed.value] } },
+    createImageBitmap: async () => ({ width: 3000, height: 2000 }),
+    fetch: async (url, options) => { seen.sent.push([url, options.body]); return answer(options) },
+    AbortSignal,
+    location: { reload: () => { seen.reloads++ } },
+    alert: m => seen.alerts.push(m),
+    confirm: m => { seen.confirms.push(m); return true },
+    ...globals,
+  }
+  vm.runInNewContext(html.match(/<script>([\s\S]*)<\/script>/)[1], context)
+  const submit = () => {
+    let blocked = false
+    form.on.submit({ preventDefault: () => { blocked = true } })
+    return !blocked
+  }
+  return { slot: slots[0], parts: slots[0].parts, slots, typed, seen, submit }
+}
+
+test('the page script reports a failed upload, retries it, and blocks submit meanwhile', async () => {
+  const id = await photoHomework()
+  const cookie = await login('dana.example.com')
+  const html = await (await call(`/a/${id}`, { host: 'dana.example.com', headers: { cookie } })).text()
+  // A rejected fetch, a server error, and a redirect to the login page that was followed.
+  const answers = [() => { throw new TypeError('offline') }, () => ({ status: 500 }), () => ({ status: 200 })]
+  for (const failure of answers) {
+    let answer = failure
+    const { slot, parts, typed, seen, submit } = runPage(html, { answer: () => answer() })
+    await parts.input.on.change()
+    assert.equal(slot.dataset.state, 'failed')
+    assert.match(parts['.status'].textContent, /התמונה לא נשמרה/)
+    assert.equal(parts.button.hidden, false)
+    assert.equal(typed.value, 'typed answer')
+    assert.equal(submit(), false)
+    assert.equal(seen.alerts.length, 1)
+
+    let release
+    answer = () => new Promise(resolve => { release = resolve })
+    const retried = parts.button.on.click()
+    assert.equal(slot.dataset.state, 'sending')
+    assert.equal(parts.input.disabled, true)
+    assert.equal(submit(), false)
+    release({ status: 204 })
+    await retried
+    assert.equal(slot.dataset.state, 'saved')
+    assert.deepEqual(seen.sent, Array(2).fill([`/a/${id}/photo/0`, 'made-up blob']))
+    assert.equal(submit(), true)
+    // The text answer and the photo are both counted.
+    assert.ok(!seen.confirms[0].includes('נשארו'))
+    assert.equal(seen.reloads, 0)
+  }
+})
+
+test('after a reload the page shows the saved photo and counts it as answered', async () => {
+  const id = await photoHomework()
+  const cookie = await login('dana.example.com')
+  await upload(`/a/${id}/photo/0`, cookie)
+  const html = await (await call(`/a/${id}`, { host: 'dana.example.com', headers: { cookie } })).text()
+  assert.ok(html.includes(`src="/a/${id}/photo/0"`))
+  assert.ok(html.includes('>התמונה נשמרה<'))
+  const { slot, seen, submit } = runPage(html, { answer: () => ({ status: 409 }) })
+  assert.equal(slot.dataset.state, 'saved')
+  assert.equal(submit(), true)
+  assert.ok(!seen.confirms[0].includes('נשארו'))
+})
+
+test('on the result page a saved retake, or one already taken, reloads the page', async () => {
+  const html = result({
+    id: 'x', title: 't', subject: 's', questions: [photoQuestion], answers: ['📷'], score: null, submitted_at: Date.now(),
+    results: [{ score: null, unreadable: true }],
+  })
+  for (const status of [204, 409]) {
+    const { parts, seen } = runPage(html, { answer: () => ({ status }) })
+    await parts.input.on.change()
+    assert.equal(seen.reloads, 1)
+  }
+  const { slot, seen, parts } = runPage(html, { answer: () => ({ status: 500 }) })
+  await parts.input.on.change()
+  assert.deepEqual([slot.dataset.state, seen.reloads], ['failed', 0])
+})
+
+const retakePage = count => result({
+  id: 'x', title: 't', subject: 's', questions: Array(count).fill(photoQuestion), answers: Array(count).fill('📷'), score: null,
+  submitted_at: Date.now(), results: Array(count).fill({ score: null, unreadable: true }),
+})
+
+// A fetch that answers when the test says so, one release per request.
+function held() {
+  const release = []
+  return { release, answer: () => new Promise(resolve => release.push(status => resolve({ status }))) }
+}
+
+test('with two retakes on the page, the last one to finish reloads it', async () => {
+  for (const status of [204, 409]) {
+    const { release, answer } = held()
+    const { slots: [first, second], seen } = runPage(retakePage(2), { answer })
+    const sent = [first, second].map(s => s.parts.input.on.change())
+    await new Promise(resolve => setImmediate(resolve))
+    release[0](status)
+    await sent[0]
+    assert.equal(seen.reloads, 0)
+    assert.deepEqual([first.dataset.state, first.parts['.status'].textContent, first.parts.input.disabled], ['saved', 'התמונה נשמרה', true])
+    assert.equal(second.dataset.state, 'sending')
+    release[1](status)
+    await sent[1]
+    assert.equal(seen.reloads, 1)
+  }
+})
+
+test('a failed retake holds the reload until its retry succeeds', async () => {
+  for (const status of [204, 409]) {
+    let next = 500
+    const { slots: [first, second], seen } = runPage(retakePage(2), { answer: () => ({ status: next }) })
+    await second.parts.input.on.change()
+    next = status
+    await first.parts.input.on.change()
+    assert.deepEqual([first.dataset.state, second.dataset.state, seen.reloads], ['saved', 'failed', 0])
+    assert.equal(second.parts.button.hidden, false)
+    await second.parts.button.on.click()
+    assert.equal(seen.reloads, 1)
+  }
+})
+
+test('without AbortSignal.timeout an upload is still sent, and still times out', async () => {
+  for (const Controller of [AbortController, undefined]) {
+    for (const AbortSignal of [undefined, {}]) {
+      const timers = []
+      let reply = () => ({ status: 204 }), options
+      const { slot, parts, seen } = runPage(retakePage(1), {
+        answer: o => { options = o; return reply() },
+        globals: { AbortSignal, AbortController: Controller, setTimeout: (fn, ms) => timers.push({ fn, ms }), clearTimeout: n => { timers[n - 1].cleared = true } },
+      })
+      await parts.input.on.change()
+      assert.deepEqual([slot.dataset.state, seen.reloads, options.credentials], ['saved', 1, 'same-origin'])
+      assert.deepEqual([timers[0].ms, timers[0].cleared], [90000, true])
+      // No answer at all, from a fetch that ignores the signal.
+      reply = () => new Promise(() => {})
+      const sent = parts.input.on.change()
+      await new Promise(resolve => setImmediate(resolve))
+      timers[1].fn()
+      await sent
+      assert.equal(slot.dataset.state, 'failed')
+      assert.match(parts['.status'].textContent, /התמונה לא נשמרה/)
+      assert.equal(options.signal?.aborted, Controller && true)
+    }
+  }
+})
+
+test('without createImageBitmap or toBlob the photo is shrunk another way, and without fetch the child is told', async () => {
+  const canvas = { getContext: () => ({ drawImage() {} }), toDataURL: () => `data:image/jpeg;base64,${JPEG.toString('base64')}` }
+  const old = readable => ({
+    createImageBitmap: undefined, atob, Blob,
+    FileReader: class { readAsDataURL() { this.result = 'data:made-up'; this.onload() } },
+    Image: class { width = 3000; height = 2000; set src(_) { readable ? this.onload() : this.onerror() } },
+  })
+  const run = globals => runPage(retakePage(1), { answer: () => ({ status: 204 }), canvas, globals })
+
+  const sent = run(old(true))
+  await sent.slot.parts.input.on.change()
+  assert.equal(sent.slot.dataset.state, 'saved')
+  assert.equal(sent.seen.sent[0][1].type, 'image/jpeg')
+  assert.deepEqual(Buffer.from(await sent.seen.sent[0][1].arrayBuffer()), JPEG)
+
+  const broken = run(old(false))
+  await broken.slot.parts.input.on.change()
+  assert.match(broken.slot.parts['.status'].textContent, /לא הצלחנו לקרוא/)
+  assert.equal(broken.seen.sent.length, 0)
+
+  const offline = run({ ...old(true), fetch: undefined })
+  await offline.slot.parts.input.on.change()
+  assert.equal(offline.slot.dataset.state, 'failed')
+  assert.match(offline.slot.parts['.status'].textContent, /התמונה לא נשמרה/)
 })

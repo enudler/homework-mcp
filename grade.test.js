@@ -37,3 +37,11 @@ test('parseGrades reads JSON wrapped in prose, clamps, and ignores questions it 
   const got = parseGrades('Sure!\n```json\n[{"i":2,"score":1.4,"feedback":"יפה"},{"i":9,"score":1}]\n```', [2, 4])
   assert.deepEqual([...got], [[2, { score: 1, feedback: 'יפה' }]])
 })
+
+test('parseGrades takes unreadable for a photo only, and it wins over a score', () => {
+  const reply = JSON.stringify([{ i: 0, unreadable: true, score: 1, feedback: 'f' }, { i: 1, unreadable: true }, { i: 2, unreadable: true, score: 0.5 }])
+  assert.deepEqual([...parseGrades(reply, [0, 1, 2], [0])], [
+    [0, { score: null, unreadable: true, feedback: 'f' }],
+    [2, { score: 0.5, feedback: '' }],
+  ])
+})

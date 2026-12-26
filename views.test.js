@@ -211,3 +211,17 @@ test('an expression cut by the Telegram slice keeps its marks in pairs', () => {
   // The expression is judged whole, so a cut that ends on an operator is still isolated.
   assert.ok(text.includes(iso(long.slice(0, 300))))
 })
+
+test('an unreadable photo shows arithmetic in its question and feedback in the right order', () => {
+  const a = make({
+    score: null, questions: [{ type: 'photo', q: 'פתרו: 12 - 5 = ?', answer: 'a', points: 1 }],
+    answers: ['📷 תמונה'], results: [{ score: null, unreadable: true, feedback: 'לא רואים את 20 - 8, צלמו שוב' }],
+  })
+  const html = result(a)
+  assert.ok(html.includes(`<span class="bidi">פתרו: ${bdi('12 - 5 = ?')}</span>`))
+  assert.ok(html.includes(`<p class="bidi">לא רואים את ${bdi('20 - 8')}, צלמו שוב</p>`))
+  const lines = telegramText('Dana', a, 'https://dana.example.com/a/1').join('\n').split('\n')
+  assert.ok(lines.includes('📷 שאלה 1 · צריך לצלם שוב'))
+  assert.ok(lines.includes(`פתרו: ${iso('12 - 5 = ?')}`))
+  assert.ok(lines.includes(`💬 לא רואים את ${iso('20 - 8')}, צלמו שוב`))
+})

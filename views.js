@@ -1,3 +1,5 @@
+import { gradable } from './grade.js'
+
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 
 // In a right-to-left paragraph the browser reorders "12 - 5" to "5 - 12", so arithmetic is isolated
@@ -243,6 +245,9 @@ fieldset{border:0;margin:0;padding:0;min-width:0}
 .hint{color:var(--soft);font-size:.85rem;margin:-.3rem 0 .5rem}
 .slot{display:flex;gap:.6rem;padding:.25rem 0}.slot .meta{flex:none;width:6.2rem}
 .shot{display:block;max-width:100%;border-radius:12px;margin:.6rem 0}
+.shot[hidden]{display:none}
+.photo .status{font-weight:600}
+.photo[data-state=failed] .status{color:var(--bad)}
 .passage{background:#fffdf6;border:1px solid var(--line);border-radius:16px;padding:1rem 1.1rem;margin:.7rem 0}
 .actions{display:flex;flex-wrap:wrap;gap:.7rem;margin-top:1.2rem}
 .score{display:flex;align-items:center;gap:1rem;margin:1rem 0}
@@ -310,9 +315,9 @@ export function home(name, rows, hasCalendar, login) {
     <span class="chip">${show(a.subject)}</span>
     <span class="meta">${a.questions.length} שאלות · ${a.submitted_at ? `הוגש ${day(a.submitted_at)}` : `נוסף ${day(a.created_at)}`}</span>
   </span>
-  ${a.submitted_at
-    ? (a.score === null ? '<span class="badge mid">בבדיקה</span>' : `<span class="badge ${tone(a.score)}">${a.score}</span>`)
-    : '<span class="go">להתחיל ←</span>'}
+  ${!a.submitted_at ? '<span class="go">להתחיל ←</span>'
+    : a.results?.some(r => r.unreadable) ? '<span class="badge mid">צריך לצלם שוב</span>'
+    : a.score === null ? '<span class="badge mid">בבדיקה</span>' : `<span class="badge ${tone(a.score)}">${a.score}</span>`}
 </a>`
   return page(`העבודות של ${name}`, `
 <div class="top">
@@ -349,14 +354,97 @@ ${a.passage ? `<div class="passage bidi">${show(a.passage)}</div>` : ''}`
 
 const qtext = (q, i, tag, attrs = '') => `<${tag}${attrs} class="qt"><span class="n">${i + 1}.</span><span class="bidi">${show(q.q)}</span></${tag}>`
 
-export function assignment(a) {
+// One photo answer: the chosen file is shrunk and saved on the server at once.
+const photoSlot = (a, i, { src, saved, busy, reload }) => `<div class="photo" data-url="/a/${a.id}/photo/${i}" data-busy="${busy}"${saved ? ' data-state="saved"' : ''}${reload ? ' data-reload' : ''}>
+<input type="file" id="p${i}" accept="image/*" class="noprint">
+<p class="status noprint" role="status">${saved ? 'התמונה נשמרה' : ''}</p>
+<button type="button" class="ghost noprint" hidden>לנסות שוב</button>
+<img class="shot" alt="" ${src ? `src="/a/${a.id}/photo/${i}" onerror="this.hidden=true"` : 'hidden'}>
+</div>`
+
+// Children use old tablets: a browser function that may be missing has a fallback, or ends in the Hebrew message.
+const PHOTO_SCRIPT = `
+const photoSlots = [...document.querySelectorAll('.photo')]
+const unsent = s => s.dataset.state === 'sending' || s.dataset.state === 'failed'
+let reloadWanted = false
+// A reload would drop what another slot is sending or keeps for a retry, so the last one to finish reloads.
+const reloadWhenIdle = () => { if (reloadWanted && !photoSlots.some(unsent)) location.reload() }
+const post = (url, options) => {
+  if (typeof AbortSignal === 'function' && AbortSignal.timeout) return fetch(url, Object.assign(options, { signal: AbortSignal.timeout(90000) }))
+  return new Promise((resolve, reject) => {
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null
+    // Rejects by itself too: without AbortController, or where fetch ignores the signal.
+    const timer = setTimeout(() => { if (ctl) ctl.abort(); reject() }, 90000)
+    fetch(url, ctl ? Object.assign(options, { signal: ctl.signal }) : options)
+      .then(r => { clearTimeout(timer); resolve(r) }, e => { clearTimeout(timer); reject(e) })
+  })
+}
+const decode = file => typeof createImageBitmap === 'function' ? createImageBitmap(file) : new Promise((resolve, reject) => {
+  const reader = new FileReader(), picture = new Image()
+  picture.onload = () => resolve(picture)
+  picture.onerror = reader.onerror = reject
+  reader.onload = () => { picture.src = reader.result }
+  reader.readAsDataURL(file)
+})
+const jpeg = c => new Promise((resolve, reject) => {
+  if (c.toBlob) return c.toBlob(b => (b ? resolve(b) : reject()), 'image/jpeg', 0.8)
+  const bytes = atob(c.toDataURL('image/jpeg', 0.8).split(',')[1])
+  resolve(new Blob([Uint8Array.from(bytes, ch => ch.charCodeAt(0))], { type: 'image/jpeg' }))
+})
+for (const slot of photoSlots) {
+  const inp = slot.querySelector('input'), status = slot.querySelector('.status'), retry = slot.querySelector('button'), img = slot.querySelector('img')
+  let blob
+  const show = (state, text) => {
+    slot.dataset.state = state
+    status.textContent = text
+    retry.hidden = state !== 'failed'
+    // A saved retake may wait here for the reload, and takes no other photo.
+    inp.disabled = state === 'sending' || (state === 'saved' && 'reload' in slot.dataset)
+  }
+  const upload = async () => {
+    show('sending', slot.dataset.busy)
+    let code
+    try {
+      // Older browsers leave the session cookie out unless asked to send it.
+      code = (await post(slot.dataset.url, { method: 'POST', headers: { 'Content-Type': 'image/jpeg' }, body: blob, credentials: 'same-origin' })).status
+    } catch (e) {}
+    // Only 204 is success: an expired session redirects to the login page, which answers 200.
+    if (code !== 204 && code !== 409) return show('failed', 'התמונה לא נשמרה. אפשר לנסות שוב, ואם זה לא עוזר, לרענן את הדף.')
+    show('saved', 'התמונה נשמרה')
+    if (code === 409 || 'reload' in slot.dataset) reloadWanted = true
+    reloadWhenIdle()
+  }
+  retry.addEventListener('click', upload)
+  inp.addEventListener('change', async () => {
+    if (!inp.files[0]) return
+    const before = [slot.dataset.state || '', status.textContent]
+    // Already busy while the file is shrunk, so the homework cannot be sent without it.
+    show('sending', slot.dataset.busy)
+    try {
+      const bmp = await decode(inp.files[0]), k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height))
+      const c = Object.assign(document.createElement('canvas'), { width: bmp.width * k, height: bmp.height * k })
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height)
+      const shrunk = await jpeg(c)
+      img.src = c.toDataURL('image/jpeg', 0.8)
+      img.hidden = false
+      blob = shrunk
+    } catch (e) {
+      show(before[0], 'לא הצלחנו לקרוא את התמונה, אפשר לנסות לצלם שוב')
+      retry.hidden = before[0] !== 'failed'
+      return
+    }
+    await upload()
+  })
+}`
+
+export function assignment(a, saved = []) {
   const question = (q, i) => {
     if (q.type === 'text') {
       return `<div class="card q">${qtext(q, i, 'label', ` for="q${i}"`)}<textarea id="q${i}" name="q${i}" dir="auto" maxlength="5000"></textarea></div>`
     }
     if (q.type === 'photo') {
       return `<div class="card q">${qtext(q, i, 'label', ` for="p${i}"`)}<p class="hint">פותרים במחברת, מצלמים ומעלים את התמונה</p>
-<input type="file" id="p${i}" accept="image/*" class="noprint"><input type="hidden" name="q${i}"><img class="shot" alt="" hidden></div>`
+${photoSlot(a, i, { src: saved.includes(i), saved: saved.includes(i), busy: 'שולחים את התמונה…' })}</div>`
     }
     const kind = q.type === 'single' ? 'radio' : 'checkbox'
     return `<div class="card q"><fieldset>${qtext(q, i, 'legend')}
@@ -381,21 +469,16 @@ try {
       if (el.type === 'radio' || el.type === 'checkbox') { if (el.value === v) el.checked = true } else el.value = v
     }
   }
-} catch {}
-const save = () => localStorage.setItem(key, JSON.stringify([...new FormData(f)].filter(([, v]) => !v.startsWith('data:'))))
+} catch (e) {}
+const save = () => localStorage.setItem(key, JSON.stringify([...new FormData(f)]))
 f.addEventListener('input', save)
-for (const inp of f.querySelectorAll('input[type=file]')) inp.addEventListener('change', async () => {
-  const hidden = inp.nextElementSibling, img = hidden.nextElementSibling
-  if (!inp.files[0]) return
-  try {
-    const bmp = await createImageBitmap(inp.files[0]), k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height))
-    const c = Object.assign(document.createElement('canvas'), { width: bmp.width * k, height: bmp.height * k })
-    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height)
-    hidden.value = img.src = c.toDataURL('image/jpeg', 0.8); img.hidden = false
-  } catch { alert('לא הצלחנו לקרוא את התמונה, אפשר לנסות לצלם שוב') }
-})
+${PHOTO_SCRIPT}
 f.addEventListener('submit', e => {
-  const left = total - names().size
+  if (photoSlots.some(unsent)) {
+    e.preventDefault()
+    return alert('יש תמונה שעוד לא נשמרה. כדאי לחכות רגע, או ללחוץ על "לנסות שוב".')
+  }
+  const left = total - names().size - photoSlots.filter(s => s.dataset.state === 'saved').length
   const msg = (left ? 'נשארו ' + left + ' שאלות בלי תשובה. ' : '') + 'להגיש? אחרי ההגשה אי אפשר לשנות.'
   if (!confirm(msg)) return e.preventDefault()
   const b = document.getElementById('send'); b.disabled = true; b.textContent = 'בודקים את התשובות…'
@@ -408,11 +491,14 @@ const verdict = s => s === null ? ['mid', '⏳ ממתין לבדיקה'] : s ===
 export function result(a) {
   const question = (q, i) => {
     const r = a.results[i], ans = a.answers[i]
-    const [cls, label] = verdict(r.score)
+    const [cls, label] = r.unreadable ? ['mid', '📷 צריך לצלם שוב'] : verdict(r.score)
     // A parent's correction replaces what explained the old score: the grader's feedback and the answer key.
     const fix = r.correction
     let body
-    if (q.type === 'text' || q.type === 'photo') {
+    if (r.unreadable) {
+      body = `${r.feedback ? `<p class="bidi">${show(r.feedback)}</p>` : ''}
+${photoSlot(a, i, { src: true, busy: 'בודקים את התמונה…', reload: true })}`
+    } else if (q.type === 'text' || q.type === 'photo') {
       body = `${q.type === 'photo' && ans ? `<img class="shot" alt="" src="/a/${a.id}/photo/${i}" onerror="this.hidden=true">` : `<div class="mine bidi">${ans ? show(ans) : '<span class="meta">לא נכתבה תשובה</span>'}</div>`}
 ${r.feedback && !fix ? `<p class="bidi">${show(r.feedback)}</p>` : ''}
 ${r.score !== null && r.score < 1 ? `<p class="meta">תשובה לדוגמה:</p><p class="bidi">${show(q.answer)}</p>` : ''}`
@@ -428,40 +514,44 @@ ${r.score !== null && r.score < 1 ? `<p class="meta">תשובה לדוגמה:</p
     const corrected = fix ? `<p class="meta">✏️ הורה תיקן את הציון</p>${fix.note ? `<p class="bidi">${show(fix.note)}</p>` : ''}` : ''
     return `<div class="card q">${qtext(q, i, 'div')}<div class="verdict ${cls}">${label}</div>${corrected}${body}</div>`
   }
-  const pending = a.results.filter(r => r.score === null).length
+  const waiting = a.results.filter(gradable).length
+  const unreadable = a.results.filter(r => r.unreadable).length
+  const retakeOnly = unreadable && !waiting
   return page(a.title, `${header(a)}
 <div class="score">
-  ${a.score === null ? '<span class="num mid">⏳</span>' : `<span class="num ${tone(a.score)}">${a.score}</span>`}
-  <div><strong>${a.score === null ? 'התשובות בבדיקה' : 'הציון שלך'}</strong><br>
-  <span class="meta">הוגש ${day(a.submitted_at)}${pending && a.score !== null ? ` · ${pending} שאלות עוד בבדיקה, הציון יתעדכן` : ''}</span></div>
+  ${a.score === null ? `<span class="num mid">${retakeOnly ? '📷' : '⏳'}</span>` : `<span class="num ${tone(a.score)}">${a.score}</span>`}
+  <div><strong>${a.score !== null ? 'הציון שלך' : retakeOnly ? 'צריך לצלם שוב' : 'התשובות בבדיקה'}</strong><br>
+  <span class="meta">הוגש ${day(a.submitted_at)}${waiting && a.score !== null ? ` · ${waiting} שאלות עוד בבדיקה, הציון יתעדכן` : ''}${unreadable ? ' · הציון לא סופי · צריך לצלם שוב' : ''}</span></div>
 </div>
 ${a.questions.map(question).join('')}
 <div class="actions noprint"><button type="button" class="ghost" onclick="print()">🖨 הדפסה</button></div>
-<script>localStorage.removeItem('draft:${a.id}')</script>`)
+<script>localStorage.removeItem('draft:${a.id}')${unreadable ? PHOTO_SCRIPT : ''}</script>`)
 }
 
 // Returns one or more messages, each under Telegram's 4096-character limit.
 export function telegramText(name, a, url) {
   const num = n => +n.toFixed(2)
   const pick = (q, v) => [].concat(v ?? []).map(j => q.options[j]).join(', ') || '—'
-  let earned = 0, total = 0, pending = 0
+  let earned = 0, total = 0, pending = 0, unreadable = 0
   const blocks = a.questions.map((q, i) => {
-    const { score: s, feedback } = a.results[i]
-    if (s === null) pending++
+    const { score: s, feedback, unreadable: retake } = a.results[i]
+    if (retake) unreadable++
+    else if (s === null) pending++
     else { earned += s * q.points; total += q.points }
-    const mark = s === null ? '⏳' : s === 1 ? '✅' : s === 0 ? '❌' : '🟡'
-    const got = s === null ? 'עוד לא נבדק' : `${num(s * q.points)} מתוך ${q.points} נק'`
+    const mark = retake ? '📷' : s === null ? '⏳' : s === 1 ? '✅' : s === 0 ? '❌' : '🟡'
+    const got = retake ? 'צריך לצלם שוב' : s === null ? 'עוד לא נבדק' : `${num(s * q.points)} מתוך ${q.points} נק'`
     const lines = [`${mark} שאלה ${i + 1} · ${got}`, showPlain(q.q, 150)]
     lines.push(`✍️ התשובה שניתנה: ${showPlain(q.options ? pick(q, a.answers[i]) : a.answers[i] || '—', 300)}`)
     if (s !== 1) lines.push(`🎯 התשובה הנכונה: ${showPlain(q.options ? pick(q, q.correct) : q.answer, 300)}`)
     if (feedback) lines.push(`💬 ${showPlain(feedback)}`)
     return lines.join('\n')
   })
+  const open = [unreadable && `צריך לצלם שוב: ${unreadable}`, pending && `${pending} שאלות עוד לא נבדקו`].filter(Boolean).join(', ')
   const head = [
     `📝 ${name} · הוגש: ${showPlain(a.title)} (${showPlain(a.subject)})`,
-    `ציון: ${a.score ?? '—'}${pending ? ` (זמני, ${pending} שאלות עוד לא נבדקו)` : ''}`,
+    `ציון: ${a.score ?? '—'}${open ? ` (${unreadable ? 'לא סופי' : 'זמני'}, ${open})` : ''}`,
     total ? `חישוב: ${num(earned)} נקודות מתוך ${num(total)} = ${a.score}%` : '',
-    'בחירה מרובה: כל בחירה נכונה מוסיפה וכל בחירה שגויה מורידה. שאלה פתוחה או תמונה: הבודק נותן 0, חצי או מלא.',
+    'בחירה מרובה: כל בחירה נכונה מוסיפה וכל בחירה שגויה מורידה. שאלה פתוחה או תמונה: הבודק נותן 0, חצי או מלא. תמונה שאי אפשר לקרוא לא מקבלת ניקוד ומצלמים אותה שוב.',
     url,
   ].filter(Boolean).join('\n')
   const out = [head]
