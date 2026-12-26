@@ -113,7 +113,7 @@ The kid's answers and the feedback on them come back under `untrusted_child_text
 
 Deleted rows are overwritten in the file (`secure_delete`), not just unlinked.
 
-**Sent to OpenRouter** when a text or photo answer is graded: the subject, the reading passage, the questions, the model answers, the kid's text and photos, including retaken ones. The kid's name is not sent. If grading fails, the answers are kept and graded again when the result page is opened, at most every two minutes.
+**Sent to OpenRouter** when a text or photo answer is graded: the subject, the intro, the reading passage, the questions being graded with their model answers, and the kid's text and photos for them, including retaken ones. So that a question which refers to another can be graded, the other questions of that homework go along with the kid's answers to them, including the text of chosen options (at most 30 of them per request, long text shortened; no model answers, correct options or photos). The app does not add the kid's name, but what the parent's assistant wrote (intro, passage, questions, options) is sent as written, and so is what the kid typed. If grading fails, the answers are kept and graded again when the result page is opened, at most every two minutes.
 
 **Sent to Telegram** when a submission is graded: the kid's name, the assignment title, the questions, the kid's answers, the feedback, the score and the link.
 
@@ -128,7 +128,7 @@ Deleted rows are overwritten in the file (`secure_delete`), not just unlinked.
 - All text written by the assistant, the grader or the kid is HTML-escaped on the pages.
 - The description of `correct_grade` tells the assistant to use it only when the parent asks, never because of the kid's text. This is guidance to the model, not an enforced check. The original score is kept and the result page says the score was corrected.
 
-**It never** signs in to the school sites, pays for anything, or sends the kid's name to the grader.
+**It never** signs in to the school sites, pays for anything, or adds the kid's name to what it sends the grader.
 
 To delete one assignment use `delete_assignment`. To delete everything, remove the volume. To back up, copy `homework.db` from the volume while the container is stopped, or run `sqlite3 homework.db ".backup copy.db"`.
 
