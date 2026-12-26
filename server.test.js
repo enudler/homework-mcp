@@ -142,7 +142,7 @@ test('an assignment with answers waiting for a grade says so and stays out of th
     await submit(id, Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`q${i}`, i ? 'x' : '0'])))
     await check(id, 100, 9, null)
     assert.ok((await page(`/a/${id}`)).includes('9 שאלות עוד בבדיקה'))
-    assert.ok((await page('/')).includes('>100<'))
+    assert.ok((await page('/')).includes('>100<br><small>לא סופי</small><'))
     const message = sent.find(m => m.includes('ציון: 100'))
     assert.ok(message.includes('זמני, 9 שאלות עוד לא נבדקו'))
 
@@ -157,7 +157,8 @@ test('an assignment with answers waiting for a grade says so and stays out of th
     t.mock.method(Date, 'now', () => now)
     const retry = async (from, to) => {
       grades = Array.from({ length: to - from + 1 }, (_, i) => ({ i: from + i, score: 0, feedback: 'ok' }))
-      now += 3 * 60_000
+      // The second automatic round waits 10 minutes.
+      now += 11 * 60_000
       await page(`/a/${id}`)
     }
     await retry(1, 4)
