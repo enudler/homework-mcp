@@ -197,6 +197,46 @@ test('the explanation is escaped and its arithmetic isolated', () => {
   assert.ok(graded(single, 0, { score: 1 }, '<b> כי 12 - 5 = 7').includes(`<p class="bidi why">&lt;b&gt; כי ${bdi('12 - 5 = 7')}</p>`))
 })
 
+const hasPractice = html => html.includes('<div class="practice"')
+
+test('a missed choice question offers a practice try, with the answer still visible without the script', () => {
+  for (const [question, answer, score] of [[single, 1, 0], [single, null, 0], [multi, [0], 0.5], [multi, [], 0]]) {
+    const html = graded(question, answer, { score })
+    assert.ok(hasPractice(html), `${question.type} ${answer}`)
+    assert.match(html, /<div class="practice" data-right="[\d,]+" hidden>/)
+    // The explanation waits with the answer, and the answer itself is not hidden by the server.
+    assert.match(html, /<div class="answer" tabindex="-1">(?:(?!<\/div><\/div>)[\s\S])*התשובה הנכונה/)
+    assert.ok(html.indexOf(why) > html.indexOf('<div class="answer"'))
+    assert.equal(html.split('<script>').length - 1, 2)
+    assert.ok(!html.includes('<form'))
+  }
+})
+
+test('no practice for a right, written or corrected question, and then no practice script', () => {
+  for (const html of [
+    graded(single, 0, { score: 1 }),
+    graded(multi, [0, 2], { score: 1 }),
+    graded({ type: 'text', q: 'q', answer: 'a', points: 1 }, 'x', { score: 0 }),
+    graded({ type: 'photo', q: 'q', answer: 'a', points: 1 }, '📷 תמונה', { score: 0 }),
+    graded(single, 1, { score: 0, correction: { original: 0 } }),
+  ]) {
+    assert.ok(!hasPractice(html) && !html.includes('class="answer"'))
+    assert.equal(html.split('<script>').length - 1, 1)
+  }
+})
+
+test('the practice options mark the earlier picks, and the right indexes are sorted', () => {
+  const html = graded(multi, [1], { score: 0 })
+  assert.ok(html.includes('data-right="0,2"'))
+  assert.deepEqual(multi.correct, [2, 0])
+  const box = html.slice(html.indexOf('<div class="practice"'), html.indexOf('<p class="try-status"'))
+  assert.equal(box.match(/type="checkbox" name="try0" value="\d" autocomplete="off"/g).length, 3)
+  assert.equal(box.split('הבחירה הקודמת').length - 1, 1)
+  assert.match(box, /value="1"[^>]*><span class="bidi">b<\/span><span class="meta" style="flex:none">הבחירה הקודמת/)
+  assert.ok(box.includes('אפשר לסמן יותר מתשובה אחת') && !box.includes('התשובה הנכונה'))
+  assert.ok(graded(single, 1, { score: 0 }).includes('type="radio" name="try0"'))
+})
+
 test('5,000 characters of anything the tokenizer accepts are quick', () => {
   const units = [
     '1', '.', ',', ' ', '\t', '\u00a0', '\n', '(', ')', '[', ']', '+', '-', '−', '–', '×', '÷', '*', '·', '/', ':', '=', '≠', '<', '>', '^', '±',
