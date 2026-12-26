@@ -255,7 +255,7 @@ const TOOLS = {
             properties: {
               type: { type: 'string', enum: ['single', 'multi', 'text', 'photo'], description: 'single = pick one option, multi = pick all that apply, text = free-text answer, photo = the kid solves it in a notebook (drawing, chart, table) and uploads a photo' },
               q: { type: 'string', description: 'The question text' },
-              options: { type: 'array', items: { type: 'string' }, description: 'single/multi only' },
+              options: { type: 'array', items: { type: 'string' }, description: 'single/multi only, each different' },
               correct: { description: 'single: 0-based index of the right option. multi: array of 0-based indexes.' },
               answer: { type: 'string', description: 'text/photo only: the model answer the AI grader compares against; say what a full-credit answer must include' },
               points: { type: 'number', description: 'Weight in the score, default 1' },

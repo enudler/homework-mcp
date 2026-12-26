@@ -16,6 +16,13 @@ export function validateQuestions(questions) {
     if (!Array.isArray(q.options) || q.options.length < 2 || q.options.some(o => typeof o !== 'string' || !o.trim())) {
       fail('options must be at least 2 non-empty strings')
     }
+    // Texts that look the same on the page are the same. Case and niqqud stay: either can be the point of a question.
+    const seen = new Map()
+    q.options.forEach((o, j) => {
+      const shown = o.normalize('NFC').trim().replace(/\s+/g, ' ')
+      if (seen.has(shown)) fail(`options ${seen.get(shown) + 1} and ${j + 1} have the same text; every option must be different`)
+      seen.set(shown, j)
+    })
     const inRange = i => Number.isInteger(i) && i >= 0 && i < q.options.length
     if (q.type === 'single') {
       if (!inRange(q.correct)) fail('correct must be the 0-based index of the right option')

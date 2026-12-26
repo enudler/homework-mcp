@@ -33,6 +33,28 @@ test('validateQuestions rejects an out-of-range correct index', () => {
   }
 })
 
+test('validateQuestions refuses two options that look the same, naming both', () => {
+  const same = [
+    ['אבא', 'אמא', 'אבא'],
+    ['big dog', 'cat', '  big   dog\n'],
+    // The same letter with its two marks in either order.
+    ['\u05d1\u05bc\u05b7', 'cat', '\u05d1\u05b7\u05bc'],
+  ]
+  const ok = { type: 'text', q: 'x', answer: 'y' }
+  for (const options of same) {
+    for (const [type, correct] of [['single', 1], ['multi', [1]]]) {
+      assert.throws(() => validateQuestions([ok, { type, q: 'x', options, correct }]),
+        { message: 'question 2: options 1 and 3 have the same text; every option must be different' })
+    }
+  }
+})
+
+test('validateQuestions keeps options that differ in case or niqqud, as they were written', () => {
+  for (const options of [['A', 'a'], ['דָּג', 'דַּג'], [' a ', 'b']]) {
+    assert.deepEqual(validateQuestions([{ type: 'single', q: 'x', options, correct: 0 }])[0].options, options)
+  }
+})
+
 test('parseGrades reads JSON wrapped in prose, clamps, and ignores questions it was not asked about', () => {
   const got = parseGrades('Sure!\n```json\n[{"i":2,"score":1.4,"feedback":"יפה"},{"i":9,"score":1}]\n```', [2, 4])
   assert.deepEqual([...got], [[2, { score: 1, feedback: 'יפה' }]])

@@ -4,7 +4,7 @@ Lets a parent's AI assistant set homework for their kids, and gives each kid a s
 
 ## What it does
 
-- The assistant writes assignments for one kid: pick-one, pick-all-that-apply, free-text, or a photo of notebook work.
+- The assistant writes assignments for one kid: pick-one, pick-all-that-apply, free-text, or a photo of notebook work. The options of a choice question must all be different.
 - Each kid opens their own host name (`<slug>.<BASE_DOMAIN>`), signs in with a code, and answers on screen or prints the page.
 - Choice questions are graded in the app. Text and photo answers are graded by an LLM (through OpenRouter) against the model answer the assistant wrote.
 - Each photo is saved on the server as soon as it is chosen. If the grader cannot read one, it gets no score and the kid can replace just that photo.

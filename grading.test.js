@@ -394,6 +394,15 @@ test('a refused correction says why and changes nothing', async () => {
   assert.deepEqual(await get(unsent), untouched)
 })
 
+test('create_assignment with two identical options is refused and stores nothing', async () => {
+  const count = async () => (await tool('list_kids', {}))[0].open
+  const before = await count()
+  const res = await toolResult('create_assignment', { kid: 'dana', title: 't', subject: 's', questions: [{ type: 'single', q: 'q', options: ['same', 'same'], correct: 0 }] })
+  assert.equal(res.isError, true)
+  assert.equal(res.content[0].text, 'question 1: options 1 and 2 have the same text; every option must be different')
+  assert.equal(await count(), before)
+})
+
 test('the correct_grade description limits it to the parent asking', async () => {
   const { tools } = await rpc('tools/list')
   const t = tools.find(t => t.name === 'correct_grade')
